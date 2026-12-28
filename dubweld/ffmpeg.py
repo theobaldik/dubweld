@@ -65,7 +65,9 @@ def run_logged(cmd: list[str]) -> tuple[bytes, bytes]:
     except FileNotFoundError as e:
         raise ToolError(f"{cmd[0]} not found; install it or put it on PATH") from e
     if proc.returncode != 0:
-        raise ToolError(f"{Path(cmd[0]).name} failed ({proc.returncode}):\n{_tail(proc.stderr)}")
+        # mkvmerge reports errors on stdout
+        tail = _tail(proc.stderr) or _tail(proc.stdout[-2000:])
+        raise ToolError(f"{Path(cmd[0]).name} failed ({proc.returncode}):\n{tail}", proc.returncode)
     return proc.stdout, proc.stderr
 
 

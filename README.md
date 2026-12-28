@@ -85,7 +85,7 @@ For the latest development version, install from `git+https://github.com/theobal
 
 ```
 dubweld run     TARGET DONOR -o OUT.mkv [options]       # analyze + render + verify
-dubweld analyze TARGET DONOR [-o plan.json] [--report plan.html] [analysis options]
+dubweld analyze TARGET DONOR [-o plan.json] [--report plan.html] [--force] [analysis options]
 dubweld render  TARGET DONOR plan.json -o OUT.mkv [render options]
 dubweld verify  TARGET OUT.mkv [--target-track N] [--dub-track N]
 ```
@@ -123,6 +123,8 @@ Exit codes: 0 ok, 1 error, 2 usage error, 3 verification failed, 130 interrupted
 2. Listen around the cuts it prints, and in the stretches the verification lists as unchecked.
 3. If something is off, edit the plan. The segments' `target_start`, `target_end` and `offset` (seconds) are what
    renders; everything else is informational. Then re-render with `dubweld render TARGET DONOR plan.json -o synced.mkv`.
+
+`analyze` and `run` don't overwrite an existing plan without `--force`, since it may hold your edits.
 
 ## Using as a library
 

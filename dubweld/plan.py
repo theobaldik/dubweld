@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -203,12 +204,19 @@ class Plan:
             seg.donor_start = (seg.target_start - seg.offset) / self.ratio
             seg.donor_end = (seg.target_end - seg.offset) / self.ratio
 
+    def _check_numbers(self) -> None:
+        times = [self.target.duration, *(t for s in self.segments for t in (s.target_start, s.target_end, s.offset))]
+        if not all(isinstance(t, (int, float)) and math.isfinite(t) for t in [self.ratio, *times]):
+            raise PlanError("the ratio, the target's duration and every segment time must be finite numbers")
+
     def validate(self) -> None:
         """
         Check the plan is renderable.
 
-        :raises PlanError: on a non-positive ratio, an empty plan or a segment reaching before the donor's start
+        :raises PlanError: on a non-positive ratio, an empty plan, a time that is not a finite number, or a segment
+            reaching before the donor's start
         """
+        self._check_numbers()
         if not self.ratio > 0:
             raise PlanError(f"invalid ratio {self.ratio}")
         if not self.segments:
@@ -279,7 +287,7 @@ class Plan:
         """
         try:
             d = json.loads(Path(path).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as e:
+        except (OSError, ValueError) as e:
             raise PlanError(f"cannot read plan {path}: {e}") from e
         return cls.from_dict(d)
 
@@ -314,10 +322,11 @@ class Plan:
                 candidates=list(d.get("candidates", [])),
                 windows=dict(d.get("windows", {})),
             )
-        except (KeyError, TypeError, ValueError) as e:
+            plan._check_numbers()
+            plan.normalize()
+            plan.validate()
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
             raise PlanError(f"malformed plan: {e}") from e
-        plan.normalize()
-        plan.validate()
         return plan
 
     def describe(self) -> str:

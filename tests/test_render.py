@@ -6,13 +6,14 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from conftest import PAL, needs_ffmpeg, needs_mkvmerge
+from conftest import PAL, music_and_effects, needs_ffmpeg, needs_mkvmerge
 
-from dubweld.errors import RenderError
-from dubweld.ffmpeg import Tools, decode_pcm
+from dubweld.errors import RenderError, ToolError
+from dubweld.ffmpeg import Tools, decode_pcm, run
 from dubweld.plan import InputRef, Plan, Segment
 from dubweld.probe import probe
 from dubweld.render import RenderOptions, render, render_dub, speed_filter
+from dubweld.verify import verify
 
 SR = 48000
 
@@ -177,6 +178,39 @@ class TestRender:
         found = click_times(decode(out, 1, SR), SR)
         assert np.allclose(found, [1.5, 2.5], atol=0.002)
 
+    @pytest.mark.parametrize("mkvmerge", [pytest.param("mkvmerge", marks=needs_mkvmerge), "dubweld-no-such-mkvmerge"])
+    def test_dub_starts_with_a_target_clock_that_does_not(self, tmp_path: Path, mkvmerge: str) -> None:
+        """A transport stream's clock starts at 1.4 s, which mkvmerge moves to 0 and ffmpeg keeps."""
+        b = write(tmp_path / "donor.flac", clicks([1.0], 3.0, SR), SR, ["-c:a", "flac"])
+        a = tmp_path / "target.ts"
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(target_with_video(tmp_path, 3.0)), "-map", "0:v"]
+        cmd += ["-map", "0:a", "-s", "128x72", "-c:v", "mpeg2video", "-r", "25", "-c:a", "ac3", str(a)]
+        subprocess.run(cmd, check=True)
+        assert probe(a).start_time > 1
+        plan = plan_for(a, b, 3.0, 3.0, [Segment(0.0, 3.0, 0.0)], 1.0)
+        out = render(plan, a, b, tmp_path / "synced.mkv", RenderOptions(codec="flac"), tools=Tools(mkvmerge=mkvmerge))
+        original, dub = probe(out).audio
+        assert dub.start_time == pytest.approx(original.start_time, abs=0.002)
+
+    def test_ffmpeg_mux_of_an_mp4_with_subtitles(self, tmp_path: Path) -> None:
+        a = tmp_path / "target.mp4"
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(target_with_video(tmp_path, 2.0)), "-map", "0"]
+        cmd += ["-c:v", "mpeg4", "-c:a", "ac3", "-c:s", "mov_text", "-timecode", "00:00:00:00", str(a)]
+        subprocess.run(cmd, check=True)
+        b = write(tmp_path / "donor.flac", np.zeros(2 * SR), SR, ["-c:a", "flac"])
+        plan = plan_for(a, b, 2.0, 2.0, [Segment(0.0, 2.0, 0.0)], 1.0)
+        tools = Tools(mkvmerge="dubweld-no-such-mkvmerge")
+        out = render(plan, a, b, tmp_path / "synced.mkv", RenderOptions(codec="flac"), tools=tools)
+        info = probe(out)
+        assert info.subtitle_codecs == ["subrip"] and len(info.audio) == 2 and info.video is not None
+
+    @needs_mkvmerge
+    def test_mkvmerge_says_what_failed(self, tmp_path: Path) -> None:
+        (tmp_path / "target (1).mkv").write_text("not media")
+        with pytest.raises(ToolError, match="could not be recognized") as e:
+            run(["mkvmerge", "-q", "-o", str(tmp_path / "synced.mkv"), str(tmp_path / "target (1).mkv")])
+        assert e.value.returncode == 2
+
     def test_crossfade_has_no_click(self, tmp_path: Path) -> None:
         # Down-jump: two adjacent segments from different donor times meet mid-tone
         t = np.arange(10 * SR) / SR
@@ -258,6 +292,21 @@ def test_tape_rewinds_for_moved_scenes(tmp_path: Path) -> None:
     assert np.allclose(click_times(decode(out, 0, SR), SR), [2.0, 5.0], atol=0.001)
 
 
+@needs_ffmpeg
+def test_verify_hears_a_late_dub(tmp_path: Path) -> None:
+    """The dub's samples are right but its track starts late."""
+    a = write(tmp_path / "target.mkv", music_and_effects(40.0), SR, ["-c:a", "flac"])
+    late, both = tmp_path / "late.mkv", tmp_path / "synced.mkv"
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(a), "-itsoffset", "0.3", "-i", str(a), "-c", "copy"]
+    subprocess.run([*cmd, "-map", "1", str(late)], check=True)
+    subprocess.run([*cmd, "-map", "0", "-map", "1", str(both)], check=True)
+    for out in (late, both):
+        report = verify(a, out)
+        assert report.verdict == "fail", report.describe()
+        assert report.offsync[0][2] == pytest.approx(-0.3, abs=0.005)
+    assert verify(a, both, dub_track=0).verdict == "pass"
+
+
 def test_output_must_be_matroska(tmp_path: Path) -> None:
     plan = plan_for(tmp_path / "target.flac", tmp_path / "donor.flac", 1.0, 1.0, [Segment(0.0, 1.0, 0.0)], 1.0)
     with pytest.raises(RenderError, match="Matroska"):
@@ -267,10 +316,12 @@ def test_output_must_be_matroska(tmp_path: Path) -> None:
 @needs_ffmpeg
 def test_damaged_donor_does_not_hang(tmp_path: Path) -> None:
     # A truncated, partly garbage file makes ffmpeg log an error per frame; a full stderr pipe used to block it
-    good = write(tmp_path / "donor-intact.m4a", clicks([1.0], 30.0, SR), SR, ["-c:a", "aac"])
+    # The index comes first and stays whole: ffprobe turns the file down without it
+    args = ["-c:a", "aac", "-movflags", "+faststart"]
+    good = write(tmp_path / "donor-intact.m4a", music_and_effects(30.0), SR, args)
     data = bytearray(good.read_bytes())
     rng = np.random.default_rng(0)
-    for i in range(len(data) // 3, len(data), 97):
+    for i in range(data.index(b"mdat") + 5000, len(data), 97):
         data[i] = int(rng.integers(0, 256))
     bad = tmp_path / "donor.m4a"
     bad.write_bytes(bytes(data))

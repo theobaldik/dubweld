@@ -133,13 +133,17 @@ def _reach(match: np.ndarray) -> int:
     return int(good[holes[0]] if len(holes) else good[-1]) + 1
 
 
-def _longest_diagonal(corr: np.ndarray, threshold: float) -> tuple[int, int, int]:
-    """The longest run of matches along a diagonal of (donor, target) correlations: (length, donor, target)."""
-    ok = corr >= threshold
-    length = np.zeros(corr.shape[1] + 1, dtype=int)
+def _longest_diagonal(donor: np.ndarray, target: np.ndarray, threshold: float) -> tuple[int, int, int]:
+    """
+    The longest run of consecutive matches between two series of normalized frames: (length, donor, target) indices.
+    """
+    length = np.zeros(len(target) + 1, dtype=int)
     best = (0, 0, 0)
-    for i in range(corr.shape[0]):
-        length[1:] = np.where(ok[i], length[:-1] + 1, 0)
+    for i in range(len(donor)):
+        # In chunks: all pairs of two 20-minute stretches would take gigabytes
+        if i % CHUNK == 0:
+            ok = donor[i : i + CHUNK] @ target.T >= threshold
+        length[1:] = np.where(ok[i % CHUNK], length[:-1] + 1, 0)
         k = int(np.argmax(length))
         if length[k] > best[0]:
             n = int(length[k])
@@ -177,7 +181,7 @@ def settle(
     room = np.flatnonzero((target.times >= last + before.offset - frame / 2) & (target.times < first + after.offset))
     if min(len(rest), len(room)) * frame >= MIN_INSERT:
         rest = np.arange(rest[0], rest[-1] + 1)
-        n, i, k = _longest_diagonal(df[rest] @ tf[room].T, KEYFRAME_MATCH)
+        n, i, k = _longest_diagonal(df[rest], tf[room], KEYFRAME_MATCH)
         if n * frame >= MIN_INSERT:
             start = float(t[rest[i]])
             piece = Stretch(start, start + (n - 1) * frame, float(target.times[room[k]]) - start, n)

@@ -29,6 +29,8 @@ CODECS: dict[str, tuple[str, str, str]] = {
     "opus": ("libopus", "128k", ".mka"),
     "flac": ("flac", "", ".mka"),
 }
+# Containers (ffprobe's names) whose clock starts anywhere; mkvmerge moves their first timestamp to 0
+REBASED = ("mpegts", "mpeg")
 
 
 @dataclass
@@ -207,6 +209,9 @@ def render_dub(
 
     codec, default_rate, _ = CODECS[options.codec]
     args = ["-c:a", codec]
+    if codec == "aac":
+        # The default coder of ffmpeg 9.1 (nmr) never returns on clicks in digital silence
+        args += ["-aac_coder", "twoloop"]
     if options.bitrate or default_rate:
         args += ["-b:a", options.bitrate or default_rate]
     tapes: list[_Tape] = []
@@ -312,6 +317,7 @@ def mux(
     :param delay: seconds to delay the dub by (the target audio's start time)
     """
     tools = tools or Tools()
+    a_info = probe(Path(a_path), tools)
     name = options.name or "Dub"
     dub_default = options.default == "dub"
     if tools.has("mkvmerge"):
@@ -329,6 +335,8 @@ def mux(
             "--default-track-flag",
             f"0:{'yes' if dub_default else 'no'}",
         ]
+        if a_info.container in REBASED:
+            delay -= a_info.start_time
         if abs(delay) > 1e-4:
             cmd += ["--sync", f"0:{round(delay * 1000)}"]
         cmd.append(str(dub))
@@ -336,12 +344,11 @@ def mux(
             run(cmd)
         except ToolError as e:
             # mkvmerge exits 1 on warnings with a usable file
-            if not output.is_file() or "(1)" not in str(e):
+            if not output.is_file() or e.returncode != 1:
                 raise
             log.warning("mkvmerge: %s", e)
         return
     log.warning("mkvmerge not found; muxing with ffmpeg")
-    a_info = probe(Path(a_path), tools)
     n_audio = len(a_info.audio)
     # -copyts: by default ffmpeg shifts the dub's first packet (AAC priming, at -21 ms) to 0, making it 21 ms late
     cmd = [tools.ffmpeg, "-nostdin", "-v", "error", "-y", "-copyts", "-i", str(a_path)]
@@ -352,6 +359,9 @@ def mux(
         str(dub),
         "-map",
         "0",
+        # Matroska has no data tracks (an MP4's timecode)
+        "-map",
+        "-0:d?",
         "-map",
         "1:a:0",
         "-c",
@@ -361,6 +371,9 @@ def mux(
         f"-metadata:s:a:{n_audio}",
         f"title={name}",
     ]
+    for i, subtitle in enumerate(a_info.subtitle_codecs):
+        if subtitle == "mov_text":  # MP4's own text format
+            cmd += [f"-c:s:{i}", "srt"]
     for i in range(n_audio):
         cmd += [f"-disposition:a:{i}", "0" if dub_default else ("default" if i == 0 else "0")]
     cmd += [f"-disposition:a:{n_audio}", "default" if dub_default else "0", str(output)]

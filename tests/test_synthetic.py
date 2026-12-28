@@ -1,5 +1,6 @@
 """End to end on generated releases: analyze, render, verify, with a known truth."""
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -97,6 +98,17 @@ def test_video_pins_the_cut(tmp_path: Path) -> None:
     assert cut.donor_time == pytest.approx(rel.cuts_b[0], abs=0.1)
     for seg in plan.segments:
         assert seg.video_offset == pytest.approx(seg.offset, abs=0.05)
+
+
+def test_missing_video_frames_change_nothing(tmp_path: Path) -> None:
+    """Two seconds of the donor's frames are gone, its audio is whole: the rest of the video is still on time."""
+    rel = make_release(tmp_path, [(0.0, 90.0), (92.4, 180.0)], a_duration=185.0, video=True, seed=6)
+    donor = tmp_path / "donor-holes.mkv"
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(rel.b), "-vf", "select=not(between(t\\,65\\,67))"]
+    subprocess.run([*cmd, "-fps_mode", "passthrough", "-c:v", "ffv1", "-c:a", "copy", str(donor)], check=True)
+    plan = analyze(rel.a, donor, AnalyzeOptions())
+    check_plan(plan, rel)
+    assert plan.warnings == []
 
 
 @pytest.fixture(scope="module")

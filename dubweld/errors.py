@@ -10,7 +10,16 @@ class ProbeError(DubweldError):
 
 
 class ToolError(DubweldError):
-    """An external tool (ffmpeg, ffprobe, mkvmerge) is missing or failed."""
+    """
+    An external tool (ffmpeg, ffprobe, mkvmerge) is missing or failed.
+
+    :param message: what happened, with the tool's last lines of output
+    :param returncode: the tool's exit code, or None when it did not run
+    """
+
+    def __init__(self, message: str, returncode: int | None = None) -> None:
+        super().__init__(message)
+        self.returncode = returncode
 
 
 class AnalysisError(DubweldError):

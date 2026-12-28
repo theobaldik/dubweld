@@ -2,10 +2,29 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `dubweld analyze` no longer overwrites an existing plan, which may be edited by hand; pass `--force`
+- Raise `ProbeError` instead of `ToolError` for a file ffprobe can't read, as documented
+
+### Added
+
+- Add `ToolError.returncode`, the exit code of the failed tool
+
 ### Fixed
 
 - Find segments without music or effects by comparing the videos: an extended cut with many short inserts played out of
   sync from the start
+- Fail the verification of a dub whose track starts late or early; it passed at any delay
+- Place the dub right with a transport stream as the target: mkvmerge moves its clock to 0, which left the dub over a
+  second late
+- Don't hang on clicks in digital silence with ffmpeg 9.1, whose new default AAC coder never returns
+- Read the video's real frame times, so missing frames or a variable frame rate don't shift the video checks
+- Mux MP4 targets with subtitles or a timecode track when mkvmerge is missing
+- Rebuild a damaged feature cache entry instead of failing on it
+- Reject plans with times that are not finite numbers, and report files that are no plan as `PlanError`
+- Create missing folders for the plan and report, and report file errors without a traceback
+- Show mkvmerge's error messages
 
 ## [0.1.0] - 2026-11-23
 

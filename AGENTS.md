@@ -101,6 +101,12 @@ math may keep short `a` / `b` names (`a_info`, `fb`, `off_a`).
   reports a start time of -21 ms) where ffmpeg 9 drops them: every decode passes
   `AudioStream.untrimmed_priming` as `skip`, start times come from `AudioStream.first_sample_time`, video seeks
   subtract `MediaInfo.start_time`, and the ffmpeg fallback mux uses `-copyts`. CI runs ffmpeg 8 and catches a miss.
+- **AAC is encoded with `-aac_coder twoloop`.** ffmpeg 9.1 made `nmr` the default, which never returns on a mono track
+  with clicks in digital silence.
+- **Read frame times, never count them.** `VideoReader` takes timestamps from ffmpeg's `showinfo`: counted ones drift
+  after a missing frame, which showed the videos segments that don't exist and broke a correct plan.
+- **Decoding drops start times.** `verify` adds the difference back (`_start_delay`), or it passes a dub at any delay.
+  mkvmerge moves a transport stream's clock to 0 (`render.REBASED`), so the dub's delay counts from the file's start.
 - **Final offsets come from audio.** Video only places cuts, settles contested levels and finds segments without
   music: the donor's own A/V sync can be off by 0.2–0.36 s and change mid-file.
 - Never re-encode video; never touch the inputs; `render()` leaves no partial output behind.

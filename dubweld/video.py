@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from dubweld.errors import ToolError
-from dubweld.ffmpeg import Tools, run, run_logged
+from dubweld.ffmpeg import Tools, run_logged
 from dubweld.probe import MediaInfo
 
 log = logging.getLogger(__name__)
@@ -74,42 +73,49 @@ class VideoReader:
 
     def clip(self, start: float, end: float) -> Clip:
         """Frames whose (scaled audio-clock) time lies in [start, end)."""
-        fps = float(self.video.fps)
+        half = 0.5 / float(self.video.fps)
         pts0 = max(0.0, start / self.scale + self.audio_start)
-        pts1 = min(self.duration, end / self.scale + self.audio_start)
+        pts1 = min(self.duration + max(0.0, self.file_start), end / self.scale + self.audio_start)
         if pts1 <= pts0:
             return Clip(np.zeros((0, WIDTH * HEIGHT), np.uint8), np.zeros(0))
-        # Nothing exists before the stream's first frame; labels must start at the frames ffmpeg really returns
-        first = max(0, math.ceil((pts0 - self.video.start_time) * fps - 1e-6))
-        seek = self.video.start_time + first / fps
-        # Deblocking is invisible at 32x18 and costs ~10 % of the decode
-        cmd = [self.tools.ffmpeg, "-nostdin", "-v", "error", "-skip_loop_filter", "all"]
+        options: list[str] = []
+        # ffmpeg's -ss counts from the file's start time, which AAC priming can make negative
+        seek = pts0 - half - self.file_start
         if seek > 0:
-            # ffmpeg's -ss counts from the file's start time, which AAC priming can make negative
-            cmd += ["-ss", f"{seek - self.file_start - 0.5 / fps:.6f}"]
-        cmd += ["-t", f"{pts1 - seek:.6f}", "-i", str(self.path), "-map", f"0:v:{self.video.video_index}"]
-        cmd += ["-an", "-sn", "-dn", "-vf", f"scale={WIDTH}:{HEIGHT}:flags=area,format=gray"]
-        cmd += ["-fps_mode", "passthrough", "-f", "rawvideo", "-"]
-        raw = np.frombuffer(run(cmd, binary=True), dtype=np.uint8)
-        size = WIDTH * HEIGHT
-        frames = raw[: len(raw) // size * size].reshape(-1, size)
-        pts = self.video.start_time + (first + np.arange(len(frames))) / fps
-        return Clip(frames=frames.copy(), times=(pts - self.audio_start) * self.scale)
+            options += ["-ss", f"{seek:.6f}"]
+        options += ["-t", f"{pts1 - self.file_start - max(0.0, seek) + half:.6f}"]
+        frames, pts = self._decode(options)
+        # A Matroska timestamp is off by up to half a millisecond
+        inside = (pts >= pts0 - 0.001) & (pts < pts1 - half)
+        return Clip(frames=frames[inside], times=(pts[inside] - self.audio_start) * self.scale)
 
     def keyframes(self) -> Clip:
         """Only the keyframes of the whole file: several times faster than decoding every frame."""
-        # showinfo logs the timestamps, which raw video can't carry
+        frames, pts = self._decode(["-skip_frame", "nokey"])
+        return Clip(frames=frames, times=(pts - self.audio_start) * self.scale)
+
+    def _decode(self, options: list[str]) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Frames and their timestamps in the file, with ffmpeg input `options`.
+
+        The timestamps are read, not counted: with a frame missing or a variable frame rate, counted ones drift.
+        """
+        # Deblocking is invisible at 32x18 and costs ~10 % of the decode
         cmd = [self.tools.ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-v", "info", "-skip_loop_filter", "all"]
-        cmd += ["-skip_frame", "nokey", "-copyts", "-i", str(self.path), "-map", f"0:v:{self.video.video_index}"]
+        cmd += [*options, "-copyts", "-i", str(self.path), "-map", f"0:v:{self.video.video_index}"]
         cmd += ["-an", "-sn", "-dn"]
+        # Raw video can't carry timestamps; showinfo logs them
         cmd += ["-vf", f"scale={WIDTH}:{HEIGHT}:flags=area,format=gray,showinfo=checksum=0"]
         cmd += ["-fps_mode", "passthrough", "-f", "rawvideo", "-"]
         raw, logged = run_logged(cmd)
-        pts = np.array([float(x) for x in re.findall(rb"pts_time:\s*(-?[\d.]+)", logged)])
-        frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, WIDTH * HEIGHT)
-        if len(frames) != len(pts):
-            raise ToolError(f"{len(frames)} keyframes but {len(pts)} timestamps in {self.path.name}")
-        return Clip(frames=frames, times=(pts - self.audio_start) * self.scale)
+        # Not pts_time: older ffmpeg rounds it to six digits, 10 ms past 1000 s
+        base = re.search(rb"config in time_base: (\d+)/(\d+)", logged)
+        unit = int(base[1]) / int(base[2]) if base else 0.0
+        pts = np.array([int(x) for x in re.findall(rb" pts:\s*(-?\d+) ", logged)]) * unit
+        size = WIDTH * HEIGHT
+        if len(raw) != len(pts) * size:
+            raise ToolError(f"{len(raw) // size} frames but {len(pts)} timestamps in {self.path.name}")
+        return np.frombuffer(raw, dtype=np.uint8).reshape(-1, size), pts
 
 
 def black_runs(clip: Clip, frame_duration: float) -> list[Run]:

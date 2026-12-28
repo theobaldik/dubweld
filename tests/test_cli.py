@@ -6,7 +6,7 @@ import pytest
 from conftest import Release, needs_ffmpeg
 
 from dubweld.cli import EXIT_FAILED, EXIT_OK, main
-from dubweld.plan import Plan
+from dubweld.plan import InputRef, Plan, Segment
 
 pytestmark = [needs_ffmpeg, pytest.mark.slow]
 
@@ -41,6 +41,7 @@ def test_run_analyze_render_verify(act_breaks: Release, tmp_path: Path, capsys: 
                 "-o",
                 str(plan_path),
                 "--no-video",
+                "--force",
                 "--report",
                 str(tmp_path / "synced.html"),
             ]
@@ -89,6 +90,27 @@ def test_run_analyze_render_verify(act_breaks: Release, tmp_path: Path, capsys: 
 
 def test_missing_input(tmp_path: Path) -> None:
     assert main(["analyze", str(tmp_path / "target.mkv"), str(tmp_path / "donor.mkv")]) == EXIT_FAILED
+
+
+def test_analyze_keeps_a_hand_edited_plan(
+    act_breaks: Release, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = Plan(InputRef("target.mkv", 0, 10.0), InputRef("donor.mkv", 0, 10.0), 1.0, segments=[Segment(0, 9, 0.0)])
+    monkeypatch.setattr("dubweld.cli.analyze", lambda *_: plan)
+    out = tmp_path / "plans" / "synced.plan.json"
+    args = ["analyze", str(act_breaks.a), str(act_breaks.b), "-o", str(out)]
+    assert main(args) == EXIT_OK  # creates the folder
+    out.write_text("edited")
+    assert main(args) == EXIT_FAILED
+    assert out.read_text() == "edited" and "--force" in capsys.readouterr().err
+    assert main([*args, "--force"]) == EXIT_OK
+    assert Plan.load(out).segments
+
+
+def test_unwritable_output_is_an_error_not_a_traceback(act_breaks: Release, tmp_path: Path) -> None:
+    (tmp_path / "file").touch()
+    out = tmp_path / "file" / "synced.plan.json"
+    assert main(["analyze", str(act_breaks.a), str(act_breaks.b), "-o", str(out)]) == EXIT_FAILED
 
 
 @pytest.mark.parametrize("bad", [["--lang", "c z"], ["--ratio", "fast"], ["--fill", "noise"]])

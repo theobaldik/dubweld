@@ -1,19 +1,22 @@
 """Plan files, ffprobe parsing, video helpers and cut evidence."""
 
 import json
+import subprocess
 from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 import pytest
-from conftest import find_media, find_releases
+from conftest import find_media, find_releases, needs_ffmpeg
 
+from dubweld import cache
 from dubweld.cuts import silence_runs
-from dubweld.errors import PlanError, ProbeError
+from dubweld.errors import PlanError, ProbeError, ToolError
 from dubweld.features import FRAME_RATE, T0, Features
+from dubweld.ffmpeg import Tools
 from dubweld.plan import Cut, Evidence, InputRef, Plan, Segment, mmss
-from dubweld.probe import parse_probe
-from dubweld.video import Clip, black_runs, match_offset, scene_cuts
+from dubweld.probe import parse_probe, probe
+from dubweld.video import Clip, VideoReader, black_runs, match_offset, scene_cuts
 
 
 def make_plan() -> Plan:
@@ -88,6 +91,25 @@ class TestPlan:
         d["version"] = 99
         with pytest.raises(PlanError):
             Plan.from_dict(d)
+
+    @pytest.mark.parametrize("content", [b"[]", b"\xff\xfe", b'{"segments": [1]}'])
+    def test_rejects_files_that_are_no_plan(self, tmp_path: Path, content: bytes) -> None:
+        (tmp_path / "synced.plan.json").write_bytes(content)
+        with pytest.raises(PlanError):
+            Plan.load(tmp_path / "synced.plan.json")
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), "4.011", None])
+    @pytest.mark.parametrize("key", ["offset", "target_start"])
+    def test_rejects_times_that_are_no_numbers(self, key: str, value: object) -> None:
+        d = make_plan().to_dict()
+        d["segments"][1][key] = value
+        with pytest.raises(PlanError):
+            Plan.from_dict(d)
+
+    def test_a_segment_emptied_by_hand_is_dropped(self) -> None:
+        d = make_plan().to_dict()
+        d["segments"][1]["target_end"] = d["segments"][1]["target_start"]
+        assert len(Plan.from_dict(d).segments) == 3
 
     def test_json_names_target_and_donor(self, tmp_path: Path) -> None:
         make_plan().save(tmp_path / "synced.plan.json")
@@ -183,6 +205,60 @@ class TestProbe:
         assert a.untrimmed_priming == skip
         assert a.first_sample_time == pytest.approx(first, abs=1e-9)
         assert info.start_time == float(start)
+
+
+@needs_ffmpeg
+def test_probing_a_file_that_is_no_media(tmp_path: Path) -> None:
+    (tmp_path / "target.mkv").write_text("not media")
+    with pytest.raises(ProbeError, match="target.mkv"):
+        probe(tmp_path / "target.mkv")
+    with pytest.raises(ToolError):
+        probe(tmp_path / "target.mkv", Tools(ffprobe="dubweld-no-such-ffprobe"))
+
+
+@pytest.mark.parametrize("damage", [b"", b"PK\x03\x04 cut short"])
+def test_damaged_cache_entry_is_rebuilt(tmp_path: Path, damage: bytes) -> None:
+    def load() -> Features:
+        return cache.features(tmp_path / "target.mkv", 0, 1, 1.0, tmp_path, make)
+
+    def make() -> Features:
+        made.append(1)
+        return Features(bands=np.ones((32, 5), np.float32), env_db=np.zeros(5, np.float32))
+
+    made: list[int] = []
+    load()
+    next(tmp_path.glob("*.npz")).write_bytes(damage)
+    assert load().n_frames == 5 and load().n_frames == 5
+    assert len(made) == 2
+
+
+@needs_ffmpeg
+class TestVideoReader:
+    """Frame times come from the file: a counted time is wrong after a missing frame."""
+
+    @pytest.fixture
+    def reader(self, tmp_path: Path, request: pytest.FixtureRequest) -> VideoReader:
+        suffix, codecs = request.param
+        source = "testsrc=size=64x36:rate=25:d=8,select=not(between(t\\,3\\,4.99))"
+        out = tmp_path / f"donor{suffix}"
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", source, "-f", "lavfi", "-i", "sine=d=8"]
+        subprocess.run([*cmd, "-fps_mode", "passthrough", *codecs, str(out)], check=True)
+        return VideoReader(probe(out), 0, tools=Tools())
+
+    MKV = (".mkv", ["-c:v", "ffv1", "-c:a", "flac"])
+    TS = (".ts", ["-c:v", "mpeg2video", "-bf", "0", "-c:a", "ac3"])
+
+    @pytest.mark.parametrize("reader", [MKV, TS], indirect=True, ids=["mkv", "ts"])
+    def test_missing_frames(self, reader: VideoReader) -> None:
+        whole = reader.clip(0.0, 100.0)
+        gaps = np.diff(whole.times)
+        assert gaps.max() == pytest.approx(2.0, abs=0.05) and np.median(gaps) == pytest.approx(0.04, abs=0.002)
+        part = reader.clip(6.0, 7.0)
+        # Seeking in a transport stream may land on the next keyframe
+        assert 6.0 - 0.001 <= part.times[0] <= 6.5 and part.times[-1] == pytest.approx(6.96, abs=0.041)
+        # The same frames as in the whole file, at the same times
+        at = np.searchsorted(whole.times, part.times[0] - 0.001)
+        assert np.abs(whole.frames[at : at + len(part)].astype(int) - part.frames).max() <= 2
 
 
 class TestVideo:

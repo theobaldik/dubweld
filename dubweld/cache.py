@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -46,12 +47,12 @@ def features(
             with np.load(file) as data:
                 log.debug("features of %s from cache", Path(path).name)
                 return Features(bands=data["bands"], env_db=data["env_db"])
-        except (OSError, ValueError, KeyError) as e:
+        except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as e:
             log.debug("ignoring unreadable cache entry %s: %s", file, e)
     result = compute()
     try:
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
-        tmp = file.with_suffix(".tmp.npz")
+        tmp = file.with_suffix(f".{os.getpid()}.tmp.npz")
         np.savez(tmp, bands=result.bands, env_db=result.env_db)
         tmp.replace(file)
     except OSError as e:

@@ -152,6 +152,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("donor", type=Path, help="file with the dub")
     p.add_argument("-o", "--output", type=Path, help="plan file (default <target>.dubweld.json)")
     p.add_argument("--report", type=Path, help="also write an HTML report here")
+    p.add_argument("--force", action="store_true", help="overwrite an existing plan")
     _analyze_args(p)
 
     p = sub.add_parser(
@@ -233,6 +234,13 @@ def _check_inputs(*paths: Path) -> None:
             raise DubweldError(f"{p} does not exist")
 
 
+def _check_new(*paths: Path, force: bool) -> None:
+    # A hand-edited plan is work too
+    for p in paths:
+        if p.exists() and not force:
+            raise DubweldError(f"{p} exists (use --force to overwrite)")
+
+
 def _verify_and_report(
     target: Path,
     output: Path,
@@ -264,9 +272,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "analyze":
             _check_inputs(args.target, args.donor)
+            out = args.output or args.target.with_suffix(".dubweld.json")
+            _check_new(out, force=args.force)
+            for path in (out, args.report or out):
+                path.parent.mkdir(parents=True, exist_ok=True)
             plan = analyze(args.target, args.donor, _options(args, cache_dir), tools, console.progress)
             console.end_line()
-            out = args.output or args.target.with_suffix(".dubweld.json")
             plan.save(out)
             print(plan.describe())
             log.info("plan: %s", out)
@@ -288,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.no_verify:
                 return EXIT_OK
             report_path = args.report or args.output.with_suffix(".html")
+            report_path.parent.mkdir(parents=True, exist_ok=True)
             report = _verify_and_report(
                 args.target, args.output, plan, plan.target.audio_index, cache_dir, report_path, console
             )
@@ -306,10 +318,7 @@ def main(argv: list[str] | None = None) -> int:
             _check_inputs(args.target, args.donor)
             check_output(args.output)
             plan_path = args.output.with_suffix(".plan.json")
-            for path in (args.output, plan_path):
-                # A hand-edited plan is work too
-                if path.exists() and not args.force:
-                    raise DubweldError(f"{path} exists (use --force to overwrite)")
+            _check_new(args.output, plan_path, force=args.force)
             plan = analyze(args.target, args.donor, _options(args, cache_dir), tools, console.progress)
             console.end_line()
             args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -328,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         console.end_line()
         log.error("interrupted")
         return EXIT_INTERRUPTED
-    except DubweldError as e:
+    except (DubweldError, OSError) as e:
         console.end_line()
         log.error("error: %s", e)
         return EXIT_FAILED

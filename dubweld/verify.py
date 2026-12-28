@@ -14,7 +14,7 @@ from dubweld.errors import ProbeError
 from dubweld.features import FRAME_RATE, Features
 from dubweld.ffmpeg import Tools
 from dubweld.plan import mmss
-from dubweld.probe import probe
+from dubweld.probe import MediaInfo, probe
 from dubweld.xcorr import Matcher, parabolic, offset_track
 
 log = logging.getLogger(__name__)
@@ -35,6 +35,8 @@ DIALOGUE = (-0.550, -0.100)
 ACTIVE_DB = -60.0
 UNCOVERED = 60.0
 MAX_BIAS_MS = 10.0
+# Start times closer than this differ only by how encoder priming is rounded or reported
+START_SLACK = 0.010
 
 
 @dataclass
@@ -119,10 +121,24 @@ def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
     return list(zip(np.where(edges == 1)[0], np.where(edges == -1)[0]))
 
 
-def local_residuals(matcher: Matcher, dub: Features, starts: np.ndarray, m: int) -> tuple[np.ndarray, np.ndarray]:
-    """Best offset within ±1 s of 0 for each window (sub-frame), and its score."""
-    reach = int(LOCAL_REACH * FRAME_RATE)
-    lags = np.arange(-reach, reach + 1)
+def _start_delay(target: MediaInfo, output: MediaInfo, target_track: int, dub_track: int) -> float:
+    """
+    Seconds the dub starts later than the audio it is compared with: decoding drops the start times.
+
+    An output holding the target's own track too is measured against that one, since muxing may move both.
+    """
+    reference = output if target_track < dub_track else target
+    start = reference.audio_stream(target_track).first_sample_time
+    delay = output.audio_stream(dub_track).first_sample_time - start
+    return delay if abs(delay) > START_SLACK else 0.0
+
+
+def local_residuals(
+    matcher: Matcher, dub: Features, starts: np.ndarray, m: int, delay: float = 0.0
+) -> tuple[np.ndarray, np.ndarray]:
+    """Best offset within ±1 s of `delay` for each window (sub-frame), and its score."""
+    reach, center = int(LOCAL_REACH * FRAME_RATE), int(round(delay * FRAME_RATE))
+    lags = np.arange(center - reach, center + reach + 1)
     res = np.zeros(len(starts))
     sc = np.full(len(starts), -1.0)
     for i, s in enumerate(starts):
@@ -209,8 +225,12 @@ def verify(
     fo = load_features(o_info, dub_track, None, tools)
     matcher = Matcher(fa)
     glob = offset_track(matcher, fo, WINDOW, HOP, progress=progress)
-    t, starts, m = glob.times, glob.starts, glob.window_frames
-    res, sc = local_residuals(matcher, fo, starts, m)
+    # Residuals and times as heard: the dub's decoded second 0 plays `delay` after the target's
+    delay = _start_delay(a_info, o_info, target_track, dub_track)
+    t, starts, m = glob.times + delay, glob.starts, glob.window_frames
+    offsets = glob.offsets - delay
+    res, sc = local_residuals(matcher, fo, starts, m, delay)
+    res = np.where(sc > -1.0, res - delay, 0.0)
 
     k = (starts[:, None] + np.arange(0, m, 10)[None, :]).clip(0, fo.n_frames - 1)
     active = (fo.env_db[k] > ACTIVE_DB).mean(axis=1) >= 0.9
@@ -231,10 +251,10 @@ def verify(
         c for c in clusters if DIALOGUE[0] <= c[2] <= DIALOGUE[1] and _in_sync_nearby(t, matched, c[0], c[1], pieces)
     ]
     offsync = [c for c in clusters if c not in doubtful]
-    far = active & (glob.scores >= CONFIDENT) & (np.abs(glob.offsets) > LOCAL_REACH)
+    far = active & (glob.scores >= CONFIDENT) & (np.abs(offsets) > LOCAL_REACH)
     for i0, i1 in _runs(far):
-        if i1 - i0 >= 2 and np.ptp(glob.offsets[i0:i1]) <= 0.020:
-            offsync.append((float(t[i0]), float(t[i1 - 1]), float(np.median(glob.offsets[i0:i1])), int(i1 - i0)))
+        if i1 - i0 >= 2 and np.ptp(offsets[i0:i1]) <= 0.020:
+            offsync.append((float(t[i0]), float(t[i1 - 1]), float(np.median(offsets[i0:i1])), int(i1 - i0)))
     in_cluster = np.zeros(len(t), dtype=bool)
     for start, end, residual, _ in offsync + doubtful:
         in_cluster |= (t >= start) & (t <= end) & (np.abs(res - residual) <= CLUSTER_TOLERANCE)

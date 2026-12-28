@@ -79,6 +79,13 @@ class TestSettle:
         assert [s.offset for s in extra] == pytest.approx([60 * FRAME], abs=1e-6)
         assert [j.last for j in joins] == pytest.approx([500 * FRAME, 580 * FRAME], abs=FRAME)
 
+    def test_a_long_piece_in_between(self) -> None:
+        target = clip(footage(1800))
+        donor = clip(cut_out(target.frames, (300, 400), (1000, 1100)))
+        before, after = Stretch(0, 200 * FRAME, 0.0, 9), Stretch(1000 * FRAME, 1500 * FRAME, 200 * FRAME, 9)
+        extra, _ = settle(donor, target, before, after, FRAME)
+        assert [(s.offset, s.frames) for s in extra] == [(pytest.approx(100 * FRAME), pytest.approx(600, abs=2))]
+
     def test_reports_donor_footage_missing_from_the_target(self) -> None:
         shared = footage(1200)
         donor = clip(np.concatenate([shared[:600], footage(72, seed=8), shared[700:]]))

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
-from dubweld.errors import ProbeError
+from dubweld.errors import ProbeError, ToolError
 from dubweld.ffmpeg import Tools, run
 
 log = logging.getLogger(__name__)
@@ -65,7 +65,7 @@ class VideoStream:
 
 @dataclass
 class MediaInfo:
-    """The probed streams of one file."""
+    """The probed streams of one file; `container` is ffprobe's format name."""
 
     path: Path
     duration: float
@@ -74,6 +74,8 @@ class MediaInfo:
     audio: list[AudioStream] = field(default_factory=list)
     video: VideoStream | None = None
     start_time: float = 0.0
+    container: str = ""
+    subtitle_codecs: list[str] = field(default_factory=list)
 
     def audio_stream(self, audio_index: int) -> AudioStream:
         """
@@ -118,6 +120,7 @@ def parse_probe(path: Path, data: dict, size: int = 0, mtime: float = 0.0) -> Me
         size=size,
         mtime=mtime,
         start_time=_float(fmt.get("start_time")),
+        container=fmt.get("format_name", ""),
     )
     audio_index = 0
     video_index = 0
@@ -141,6 +144,8 @@ def parse_probe(path: Path, data: dict, size: int = 0, mtime: float = 0.0) -> Me
                 )
             )
             audio_index += 1
+        elif kind == "subtitle":
+            info.subtitle_codecs.append(s.get("codec_name", "?"))
         elif kind == "video":
             this_index = video_index
             video_index += 1
@@ -170,12 +175,18 @@ def probe(path: Path, tools: Tools | None = None) -> MediaInfo:
     Probe `path` with ffprobe.
 
     :raises ProbeError: when the file is missing, unreadable or has no audio
+    :raises ToolError: when ffprobe is missing
     """
     tools = tools or Tools()
     path = Path(path)
     if not path.is_file():
         raise ProbeError(f"{path} does not exist")
-    out = run([tools.ffprobe, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)])
+    try:
+        out = run([tools.ffprobe, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)])
+    except ToolError as e:
+        if e.returncode is None:
+            raise
+        raise ProbeError(f"cannot read {path}: {e}") from e
     try:
         data = json.loads(out)
     except json.JSONDecodeError as e:
