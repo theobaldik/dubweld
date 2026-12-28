@@ -17,7 +17,7 @@ PLAN_VERSION = 1
 
 
 def mmss(seconds: float, decimals: int = 1) -> str:
-    """`75.25` -> `1:15.3`; hours are added past 60 minutes (`1:02:03.0`)."""
+    """`75.3` -> `1:15.3`; hours are added past 60 minutes (`1:02:03.0`)."""
     sign = "-" if seconds < 0 else ""
     seconds = abs(seconds)
     total = round(seconds, decimals)

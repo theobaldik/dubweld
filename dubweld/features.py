@@ -72,7 +72,6 @@ def compute_features(pcm: np.ndarray) -> Features:
         pcm = np.pad(pcm, (0, WIN - len(pcm)))
     n_frames = 1 + (len(pcm) - WIN) // HOP
     window = np.hanning(WIN).astype(np.float32)
-    norm = 1.0  # raw power of [-1, 1] samples: log1p(1e4 E) then behaves like dB down to near silence
     edges = band_edges()
     energy = np.empty((N_BANDS, n_frames), dtype=np.float32)
     env = np.empty(n_frames, dtype=np.float32)
@@ -81,9 +80,10 @@ def compute_features(pcm: np.ndarray) -> Features:
         block = frames_view[start : start + CHUNK_FRAMES]
         env[start : start + len(block)] = np.sqrt(np.mean(block.astype(np.float32) ** 2, axis=1))
         spec = np.fft.rfft(block * window, axis=1)
-        power = (spec.real**2 + spec.imag**2).astype(np.float32) / norm
+        power = (spec.real**2 + spec.imag**2).astype(np.float32)
         csum = np.concatenate([np.zeros((len(block), 1), np.float32), np.cumsum(power, axis=1)], axis=1)
         energy[:, start : start + len(block)] = (csum[:, edges[1:]] - csum[:, edges[:-1]]).T
+    # On the raw power of [-1, 1] samples this behaves like dB down to near silence
     bands = np.log1p(1e4 * energy)
     bands -= moving_average(bands, int(MOVING_AVERAGE_S * FRAME_RATE))
     std = bands.std(axis=1, keepdims=True)

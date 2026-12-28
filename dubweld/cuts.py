@@ -117,8 +117,10 @@ def localize(
 
     quiet = silence_runs(donor, s_lo, s_hi)
     if quiet:
-        s, e, level = min(quiet, key=lambda q: (_distance((q[0] + q[1]) / 2, estimate, drop) - 2 * (q[1] - q[0])))
-        evidence.append(Evidence("silence", (s + e) / 2 + off_a, f"donor quiet ({level:.0f} dBFS) for {e - s:.2f} s"))
+        start, end, level = min(quiet, key=lambda q: (_distance((q[0] + q[1]) / 2, estimate, drop) - 2 * (q[1] - q[0])))
+        evidence.append(
+            Evidence("silence", (start + end) / 2 + off_a, f"donor quiet ({level:.0f} dBFS) for {end - start:.2f} s")
+        )
     evidence.append(audio_ev)
 
     chosen = evidence[0]

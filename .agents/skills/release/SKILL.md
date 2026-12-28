@@ -53,7 +53,8 @@ If a doc is wrong in a way the code can't settle (is it the doc or the code that
 
 ```bash
 uv run pytest -rs                      # note which `real` tests ran or were skipped
-black --check .
+uv run black --check .
+uv run mypy
 uv build -o "$SCRATCH/dist" && uvx twine check "$SCRATCH/dist"/*   # $SCRATCH: the session's scratchpad, never dist/ in the repo
 ```
 
@@ -122,7 +123,7 @@ Summarize:
 
 - the version and why it is that level
 - the doc fixes from step 2, each in one line
-- the check results (test count, which `real` tests ran, black, twine)
+- the check results (test count, which `real` tests ran, black, mypy, twine)
 - the changelog section, in full, as it will appear on GitHub
 
 Then give the commands for the user to run, without running any of them:

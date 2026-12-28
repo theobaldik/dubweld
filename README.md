@@ -113,7 +113,7 @@ Render options:
 | `--force`                              | overwrite the output                                                                                          |
 
 Global options: `-v` / `-vv` for more output, `-q` for less, `--no-cache` / `--cache-dir` for the feature cache (by
-default `~/.cache/dubweld`, keyed by file size and modification time).
+default `~/.cache/dubweld`, keyed by file size and modification time, at most 1 GB).
 
 Exit codes: 0 ok, 1 error, 2 usage error, 3 verification failed, 130 interrupted.
 

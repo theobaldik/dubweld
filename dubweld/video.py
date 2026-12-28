@@ -21,6 +21,9 @@ BLACK_LUMA = 20.0
 MIN_BLACK_FRAMES = 3
 SCENE_CUT_CORRELATION = 0.5
 MATCH_BLOCK = 12
+# The pair of videos is compared on clips this long (s), and believed from this correlation on
+PAIR_CLIP = 6.0
+PAIR_MIN_CORRELATION = 0.6
 
 
 @dataclass
@@ -176,3 +179,33 @@ def match_offset(donor: Clip, target: Clip, center: float, radius: float, step: 
         if best is None or corr > best[1]:
             best = (float(v), corr)
     return best
+
+
+class VideoPair:
+    """Both videos, for measuring their offset around a given stretched donor time."""
+
+    def __init__(self, target: VideoReader, donor: VideoReader) -> None:
+        self.target = target
+        self.donor = donor
+        self._memo: dict[tuple[float, float], float | None] = {}
+
+    def offset_of(self, times: list[float], audio_offset: float) -> float | None:
+        """Median video offset around stretched donor `times`, each searched within `audio_offset` ± 1 s."""
+        values = [v for v in (self._offset_at(t - PAIR_CLIP / 2, audio_offset) for t in times) if v is not None]
+        return float(np.median(values)) if values else None
+
+    def _offset_at(self, start: float, audio_offset: float) -> float | None:
+        key = (round(start, 1), round(audio_offset, 2))
+        if key not in self._memo:
+            self._memo[key] = self._match(start, audio_offset)
+        return self._memo[key]
+
+    def _match(self, start: float, audio_offset: float) -> float | None:
+        try:
+            donor = self.donor.clip(start, start + PAIR_CLIP)
+            target = self.target.clip(start + audio_offset - 1.5, start + audio_offset + PAIR_CLIP + 1.5)
+        except ToolError as e:
+            log.debug("video match at %.1f failed: %s", start, e)
+            return None
+        found = match_offset(donor, target, audio_offset, 1.0, self.target.frame_duration)
+        return found[0] if found and found[1] >= PAIR_MIN_CORRELATION else None

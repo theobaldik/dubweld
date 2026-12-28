@@ -31,6 +31,10 @@ SPARSE_HOP = 6.0
 MAX_SLOPE = 5e-5
 MIN_FLAT = 4
 
+_WRONG_INPUTS = (
+    "are these two releases of the same video, and is the audio track right (--target-track / --donor-track)?"
+)
+
 
 @dataclass
 class Candidate:
@@ -131,6 +135,26 @@ def _evaluate(matcher: Matcher, donor: Features, cand: Candidate, hop: float) ->
     track = offset_track(matcher, stretch(donor, cand.ratio), hop_s=hop)
     cand.flat, cand.confident = flat_count(track)
     cand.slope = drift_slope(track)
+    log.debug(
+        "ratio %s %.10f at %.1f s spacing: %d flat of %d confident, drift %.2e",
+        cand.name,
+        cand.ratio,
+        hop,
+        cand.flat,
+        cand.confident,
+        cand.slope,
+    )
+
+
+def _fits(cand: Candidate) -> bool:
+    return cand.flat >= MIN_FLAT and abs(cand.slope) <= MAX_SLOPE
+
+
+def _rank(cand: Candidate) -> tuple[bool, bool, float, int]:
+    # Neighboring ratios (PAL and 25/24 differ by 0.1%) can be about as flat; the drift tells them apart, even when
+    # noise pushes the right one's over MAX_SLOPE
+    enough = cand.flat >= MIN_FLAT
+    return _fits(cand), enough, -abs(cand.slope) if enough else 0.0, cand.flat
 
 
 def choose_ratio(
@@ -152,47 +176,54 @@ def choose_ratio(
     if forced is not None:
         return RatioChoice(ratio=forced, name=f"{forced:.10g}", method="forced")
     cands = candidates(fps_a, fps_b)
+    best, spacing = _best_standard(matcher, donor, cands, hop, progress)
+    snapped = RatioChoice(ratio=best.ratio, name=best.name, method="snapped", candidates=cands)
+    if _fits(best):
+        return snapped
+
+    usable = best.flat >= MIN_FLAT
+    start = best if usable else _scan(matcher, donor)
+    if start is None:
+        raise AnalysisError(f"no speed ratio gives a usable match; {_WRONG_INPUTS}")
+    estimate = _estimate(matcher, donor, start, spacing)
+    cands.append(estimate)
+    if usable and estimate.flat < best.flat + max(2, best.flat // 4):
+        # Drift measured between a few windows is noisy (2 ms over 40 s is 5e-5): keep the standard ratio unless
+        # the estimate is clearly flatter
+        log.info("estimated ratio %.8f is not flatter than %s; keeping %s", estimate.ratio, best.name, best.name)
+        return snapped
+    if estimate.flat < MIN_FLAT:
+        raise AnalysisError(
+            f"no speed ratio gives a usable match (best estimate {estimate.ratio:.6f}); {_WRONG_INPUTS}"
+        )
+    warning = (
+        f"no standard speed ratio is flat (best: {best.name}, drift {best.slope:.1e}); using the estimated ratio "
+        f"{estimate.ratio:.8f}. Check the result, and pass --ratio if you know the real one."
+    )
+    log.warning(warning)
+    return RatioChoice(ratio=estimate.ratio, name="estimated", method="estimated", candidates=cands, warning=warning)
+
+
+def _best_standard(
+    matcher: Matcher, donor: Features, cands: list[Candidate], hop: float, progress: ProgressFn | None
+) -> tuple[Candidate, float]:
+    """The best of `cands`, scored in place, and the window spacing (s) that took."""
     for i, cand in enumerate(cands):
         _evaluate(matcher, donor, cand, SPARSE_HOP)
-        log.debug(
-            "ratio %s %.10f: %d flat of %d confident, drift %.2e",
-            cand.name,
-            cand.ratio,
-            cand.flat,
-            cand.confident,
-            cand.slope,
-        )
         if progress:
             progress((i + 1) / len(cands))
+    best = max(cands, key=_rank)
+    if _fits(best) or hop >= SPARSE_HOP:
+        return best, SPARSE_HOP
+    # Too few matches for the sparse pass (a dialogue-heavy episode): look again as densely as the analysis will
+    for cand in cands:
+        if cand.flat:
+            _evaluate(matcher, donor, cand, hop)
+    return max(cands, key=_rank), hop
 
-    # Neighboring ratios (PAL and 25/24 differ by 0.1%) can be about as flat; the drift tells them apart, even when
-    # noise pushes the right one's over MAX_SLOPE
-    def rank(c: Candidate) -> tuple[bool, bool, float, int]:
-        enough = c.flat >= MIN_FLAT
-        return enough and abs(c.slope) <= MAX_SLOPE, enough, -abs(c.slope) if enough else 0.0, c.flat
 
-    best = max(cands, key=rank)
-    spacing = SPARSE_HOP
-    if not rank(best)[0] and hop < SPARSE_HOP:
-        spacing = hop
-        # Too few matches for the sparse pass (a dialogue-heavy episode): look again as densely as the analysis will
-        for cand in cands:
-            if cand.flat:
-                _evaluate(matcher, donor, cand, spacing)
-                log.debug("ratio %s at %.1f s spacing: %d flat, drift %.2e", cand.name, hop, cand.flat, cand.slope)
-        best = max(cands, key=rank)
-    if best.flat >= MIN_FLAT and abs(best.slope) <= MAX_SLOPE:
-        return RatioChoice(ratio=best.ratio, name=best.name, method="snapped", candidates=cands)
-
-    if best.flat >= MIN_FLAT:
-        start = best
-    else:
-        start = _scan(matcher, donor, cands)
-        if start is None:
-            raise AnalysisError(
-                "no speed ratio gives a usable match; are these two releases of the same video, and is the audio "
-                "track right (--target-track / --donor-track)?"
-            )
+def _estimate(matcher: Matcher, donor: Features, start: Candidate, spacing: float) -> Candidate:
+    """A free-form ratio: `start` with its drift taken out, up to three times while that keeps helping."""
     cand = Candidate(name="estimated", ratio=start.ratio * (1 + start.slope))
     for _ in range(3):
         _evaluate(matcher, donor, cand, spacing)
@@ -203,27 +234,10 @@ def choose_ratio(
         if (refined.flat, -abs(refined.slope)) <= (cand.flat, -abs(cand.slope)):
             break
         cand = refined
-    cands.append(cand)
-    if best.flat >= MIN_FLAT and cand.flat < best.flat + max(2, best.flat // 4):
-        # Drift measured between a few windows is noisy (2 ms over 40 s is 5e-5): keep the standard ratio unless
-        # the estimate is clearly flatter
-        log.info("estimated ratio %.8f is not flatter than %s; keeping %s", cand.ratio, best.name, best.name)
-        return RatioChoice(ratio=best.ratio, name=best.name, method="snapped", candidates=cands)
-    if cand.flat < MIN_FLAT:
-        raise AnalysisError(
-            f"no speed ratio gives a usable match (best estimate {cand.ratio:.6f}); are these two releases of the "
-            "same video, and is the audio track right (--target-track / --donor-track)?"
-        )
-    estimate = cand.ratio
-    warning = (
-        f"no standard speed ratio is flat (best: {best.name}, drift {best.slope:.1e}); using the estimated ratio "
-        f"{estimate:.8f}. Check the result, and pass --ratio if you know the real one."
-    )
-    log.warning(warning)
-    return RatioChoice(ratio=estimate, name="estimated", method="estimated", candidates=cands, warning=warning)
+    return cand
 
 
-def _scan(matcher: Matcher, donor: Features, cands: list[Candidate]) -> Candidate | None:
+def _scan(matcher: Matcher, donor: Features) -> Candidate | None:
     """Coarse search over 0.9-1.1 in steps an 8 s window tolerates (about 1 frame of smear)."""
     log.warning("no standard ratio matches; scanning 0.90-1.10, this takes a while")
     best: Candidate | None = None

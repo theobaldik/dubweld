@@ -6,8 +6,8 @@
 - **Run tests:** `uv run pytest` (about 2 minutes; `-m "not slow and not real"` for the fast unit tests only)
 - **Run the CLI:** `uv run dubweld run TARGET DONOR -o tries/synced.mkv` (or `uv run python -m dubweld`)
 - **Build:** `uv build`
-- **Format:** `black .` (line length 120, configured in `pyproject.toml`; not a declared dev dependency)
-- No linter or type checker is configured
+- **Format:** `uv run black .` (line length 120)
+- **Type check:** `uv run mypy` (the package only); CI runs both, and the release workflow runs all of CI first
 
 ## Requirements
 
@@ -39,15 +39,17 @@
 |---|---|
 | `probe.py` | ffprobe JSON → `MediaInfo`; skips attached cover pictures (they show up as video streams) |
 | `ffmpeg.py` | `Tools` (executable paths), `run()`, PCM decoding, streaming decoder/encoder processes |
-| `cache.py` | on-disk cache of decoded features, keyed by path, stream, size and mtime; bump `FEATURE_VERSION` when features change |
+| `cache.py` | on-disk cache of decoded features, keyed by path, stream, size and mtime, the least recently used dropped past 1 GB; bump `FEATURE_VERSION` when features change |
 | `features.py` | 16 kHz mono → 50 fps, 32 log-spaced bands, `log1p(1e4·E)` on raw power, 5 s moving average removed, z-scored per band; RMS envelope. `stretch()` resamples features by the speed ratio |
 | `xcorr.py` | `Matcher`: normalized cross-correlation of windows against the whole target. Coarse: decimated ×4 and projected on the target's top 12 principal components, top 5 peaks. Fine: exact NCC within ±12 frames (per-band `np.correlate`), parabolic sub-frame step |
 | `ratio.py` | standard ratio candidates (frame-rate quotient first), flatness and drift scoring, free-form fallback (used only when clearly flatter than the best standard ratio) |
 | `levels.py` | tight clusters (`find_levels`), crisp-vs-loose pruning (`prune_levels`), `viterbi`, `runs_of`, `changepoint` (with a dropped-material model for down-jumps) |
-| `video.py` | `VideoReader` decodes short ranges, or all keyframes, as 32×18 gray frames; black runs, scene cuts, time-based frame matching |
+| `video.py` | `VideoReader` decodes short ranges, or all keyframes, as 32×18 gray frames; black runs, scene cuts, time-based frame matching; `VideoPair` measures the videos' offset at a given time |
 | `align.py` | places the donor by its pictures: target keyframes against every donor frame → `Stretch`es (`find_stretches`), then frame by frame to the cuts and short pieces between (`settle`) |
 | `cuts.py` | `localize()`: changepoint range, then video black → scene cut → silence → audio, with evidence and confidence |
-| `analyze.py` | `analyze()` orchestrates everything into a `Plan`; a second look at the donor's unmatched head and tail with 4 s windows finds short end segments (a closing jingle). When the videos show a segment the audio missed, all pieces are rebuilt from the videos (`_pieces_from_video`) |
+| `pieces.py` | `Piece`: a donor stretch at one offset, before its cuts are placed. `pieces_from_audio` makes them from the levels; `add_edges` looks at the donor's unmatched head and tail again with 4 s windows for short end segments (a closing jingle) |
+| `rebuild.py` | when the videos show a segment the audio missed (`missed_segments`), rebuilds all pieces from the videos (`pieces_from_video`) |
+| `analyze.py` | `analyze()` orchestrates everything into a `Plan` |
 | `plan.py` | `Plan` / `Segment` / `Cut` / `Evidence` / `Gap` / `InputRef`, JSON save/load, `to_target` / `to_donor` time mapping, the text summary |
 | `render.py` | streaming render (`_Tape` readers, raised-cosine crossfades), encode, mux |
 | `verify.py` | local ±1 s residuals of the rendered track, crisp non-zero clusters (= out of sync; sparser agreement counts outside the dialogue band, only a warning near matches at 0 inside it), coverage |

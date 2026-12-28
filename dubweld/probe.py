@@ -88,11 +88,6 @@ class MediaInfo:
                 return stream
         raise ProbeError(f"{self.path.name} has no audio stream a:{audio_index} ({len(self.audio)} audio streams)")
 
-    @property
-    def signature(self) -> dict[str, float | int]:
-        """Size and mtime, the notion of "this file changed" stored in plans."""
-        return {"size": self.size, "mtime": self.mtime}
-
 
 def _fraction(text: str | None) -> Fraction | None:
     if not text or text in ("0/0", "0"):

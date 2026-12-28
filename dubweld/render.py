@@ -22,13 +22,15 @@ log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 48000
 BLOCK_SECONDS = 10.0
-CODECS: dict[str, tuple[str, str, str]] = {
-    # name: (ffmpeg encoder, default bitrate, file suffix)
-    # Matroska audio for all: mkvmerge ignores the MP4 edit list that hides AAC priming, adding 21 ms of delay
-    "aac": ("aac", "192k", ".mka"),
-    "opus": ("libopus", "128k", ".mka"),
-    "flac": ("flac", "", ".mka"),
+CODECS: dict[str, tuple[str, str]] = {
+    # name: (ffmpeg encoder, default bitrate)
+    "aac": ("aac", "192k"),
+    "opus": ("libopus", "128k"),
+    "flac": ("flac", ""),
 }
+FILLS = ("silence", "original")
+DEFAULTS = ("original", "dub")
+PITCHES = ("shift", "keep")
 # Containers (ffprobe's names) whose clock starts anywhere; mkvmerge moves their first timestamp to 0
 REBASED = ("mpegts", "mpeg")
 
@@ -59,6 +61,17 @@ class RenderOptions:
     crossfade: float = 0.030
     force: bool = False
 
+    def validate(self) -> None:
+        """
+        Check the options that name a choice.
+
+        :raises RenderError: on an unknown `codec`, `fill`, `default` or `pitch`
+        """
+        for name, choices in (("codec", tuple(CODECS)), ("fill", FILLS), ("default", DEFAULTS), ("pitch", PITCHES)):
+            value = getattr(self, name)
+            if value not in choices:
+                raise RenderError(f"unknown {name} {value!r} (choose from {', '.join(choices)})")
+
 
 def speed_filter(ratio: float, pitch: str = "shift", sample_rate: int = SAMPLE_RATE, tools: Tools | None = None) -> str:
     """
@@ -79,7 +92,7 @@ def _has_filter(tools: Tools, name: str) -> bool:
         out = run([tools.ffmpeg, "-hide_banner", "-filters"])
     except ToolError:
         return False
-    return any(line.split()[1:2] == [name] for line in str(out).splitlines() if line.strip())
+    return any(line.split()[1:2] == [name] for line in out.splitlines() if line.strip())
 
 
 class _Tape:
@@ -195,10 +208,7 @@ def render_dub(
     """
     options = options or RenderOptions()
     tools = tools or Tools()
-    if options.codec not in CODECS:
-        raise RenderError(f"unknown codec {options.codec!r} (choose from {', '.join(CODECS)})")
-    if options.fill not in ("silence", "original"):
-        raise RenderError(f"unknown fill {options.fill!r}")
+    options.validate()
     b_info = probe(Path(b_path), tools)
     b_stream = b_info.audio_stream(plan.donor.audio_index)
     channels = b_stream.channels or 2
@@ -207,7 +217,7 @@ def render_dub(
     pad = max(1, int(round(options.crossfade * sr / 2)))
     filt = speed_filter(plan.ratio, options.pitch, sr, tools)
 
-    codec, default_rate, _ = CODECS[options.codec]
+    codec, default_rate = CODECS[options.codec]
     args = ["-c:a", codec]
     if codec == "aac":
         # The default coder of ffmpeg 9.1 (nmr) never returns on clicks in digital silence
@@ -416,13 +426,14 @@ def render(
     :param keep_audio: also keep the encoded dub track at this path
     :return: `output`
     :raises RenderError: when the output exists (unless `options.force`), is one of the inputs or is not Matroska,
-        or when rendering or muxing fails
+        when an option is unknown, or when rendering or muxing fails
     :raises PlanError: when the plan can't be rendered
     :raises ProbeError: when an input can't be read
     :raises ToolError: when ffmpeg or ffprobe is missing or fails
     """
     options = options or RenderOptions()
     tools = tools or Tools()
+    options.validate()
     output = Path(output)
     check_output(output)
     if output.exists() and not options.force:
@@ -431,10 +442,10 @@ def render(
         raise RenderError("the output must not be one of the inputs")
     plan.validate()
     output.parent.mkdir(parents=True, exist_ok=True)
-    suffix = CODECS.get(options.codec, ("", "", ".mka"))[2]
     first_sample = probe(Path(target), tools).audio_stream(plan.target.audio_index).first_sample_time
     with tempfile.TemporaryDirectory(prefix=".dubweld-", dir=output.parent) as tmp:
-        dub = Path(tmp) / f"dub{suffix}"
+        # Matroska audio for every codec: mkvmerge ignores the MP4 edit list that hides AAC priming, adding 21 ms
+        dub = Path(tmp) / "dub.mka"
         partial = Path(tmp) / f"out{output.suffix.lower()}"
         render_dub(plan, target, donor, dub, options, tools, progress)
         mux(Path(target), dub, partial, options, delay=first_sample, tools=tools)

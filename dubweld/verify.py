@@ -38,6 +38,9 @@ MAX_BIAS_MS = 10.0
 # Start times closer than this differ only by how encoder priming is rounded or reported
 START_SLACK = 0.010
 
+Cluster = tuple[float, float, float, int]
+"""A stretch of windows agreeing on a residual: (start, end, residual, windows)."""
+
 
 @dataclass
 class VerifyReport:
@@ -78,9 +81,9 @@ class VerifyReport:
     windows: int
     coverage: float
     uncovered: list[tuple[float, float]] = field(default_factory=list)
-    offsync: list[tuple[float, float, float, int]] = field(default_factory=list)
+    offsync: list[Cluster] = field(default_factory=list)
     outliers: list[tuple[float, float, float]] = field(default_factory=list)
-    doubtful: list[tuple[float, float, float, int]] = field(default_factory=list)
+    doubtful: list[Cluster] = field(default_factory=list)
     dialogue: int = 0
     messages: list[str] = field(default_factory=list)
     times: list[float] = field(default_factory=list)
@@ -114,6 +117,30 @@ class VerifyReport:
             lines += [f"    {mmss(a)} - {mmss(b)} ({b - a:.0f} s)" for a, b in self.uncovered]
         lines += [f"  {m}" for m in self.messages]
         return "\n".join(lines)
+
+
+@dataclass
+class _Windows:
+    """
+    What every window of the dub says, in seconds as heard: the residual within ±1 s of offset 0 and its score, and
+    the best offset anywhere in the target (`wide_`). `active` ones have enough sound to check.
+    """
+
+    times: np.ndarray
+    residuals: np.ndarray
+    scores: np.ndarray
+    wide_offsets: np.ndarray
+    wide_scores: np.ndarray
+    active: np.ndarray
+
+    @property
+    def off(self) -> np.ndarray:
+        """Windows whose match is not at offset 0."""
+        return self.active & (np.abs(self.residuals) > NEAR_ZERO)
+
+    @property
+    def matched(self) -> np.ndarray:
+        return self.active & (np.abs(self.residuals) <= NEAR_ZERO) & (self.scores >= MATCH)
 
 
 def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
@@ -167,14 +194,12 @@ def _in_sync_nearby(
     return piece is not None and bool(np.any(zero & (t >= piece[0]) & (t <= piece[1])))
 
 
-def _crisp_clusters(
-    t: np.ndarray, r: np.ndarray, s: np.ndarray, cand: np.ndarray
-) -> list[tuple[float, float, float, int]]:
+def _crisp_clusters(t: np.ndarray, r: np.ndarray, s: np.ndarray, cand: np.ndarray) -> list[Cluster]:
     """
     Groups of >= 3 candidate windows within ±90 s (±150 s outside the dialogue band) agreeing to ±10 ms and
     outnumbering looser neighbors.
     """
-    out: list[tuple[float, float, float, int]] = []
+    out: list[Cluster] = []
     used = np.zeros(len(t), dtype=bool)
     for i in np.where(cand)[0][np.argsort(-s[cand])]:
         if used[i]:
@@ -221,84 +246,106 @@ def verify(
         dub_track = len(o_info.audio) - 1
     if Path(target).resolve() == Path(output).resolve() and dub_track == target_track:
         raise ProbeError("comparing a track with itself")
-    fa = load_features(a_info, target_track, cache_dir, tools)
-    fo = load_features(o_info, dub_track, None, tools)
-    matcher = Matcher(fa)
-    glob = offset_track(matcher, fo, WINDOW, HOP, progress=progress)
-    # Residuals and times as heard: the dub's decoded second 0 plays `delay` after the target's
-    delay = _start_delay(a_info, o_info, target_track, dub_track)
-    t, starts, m = glob.times + delay, glob.starts, glob.window_frames
-    offsets = glob.offsets - delay
-    res, sc = local_residuals(matcher, fo, starts, m, delay)
-    res = np.where(sc > -1.0, res - delay, 0.0)
+    matcher = Matcher(load_features(a_info, target_track, cache_dir, tools))
+    dub = load_features(o_info, dub_track, None, tools)
+    w = _measure(matcher, dub, _start_delay(a_info, o_info, target_track, dub_track), progress)
 
-    k = (starts[:, None] + np.arange(0, m, 10)[None, :]).clip(0, fo.n_frames - 1)
-    active = (fo.env_db[k] > ACTIVE_DB).mean(axis=1) >= 0.9
-    matched = active & (sc >= MATCH) & (np.abs(res) <= NEAR_ZERO)
-    confident = matched & (sc >= CONFIDENT)
-    dialogue = active & (sc >= MATCH) & (res >= DIALOGUE[0]) & (res <= DIALOGUE[1])
-
-    signed = res[confident if confident.any() else matched] * 1000
-    median_ms = float(np.median(np.abs(signed))) if len(signed) else float("nan")
-    max_ms = float(np.abs(signed).max()) if len(signed) else float("nan")
-    bias_ms = float(np.median(signed)) if len(signed) else float("nan")
-
-    # A consistent non-zero offset is an error; the dialogue match wanders and does not form crisp clusters
-    off = active & (sc >= CLUSTER_SCORE) & (np.abs(res) > NEAR_ZERO)
-    clusters = _crisp_clusters(t, res, sc, off)
-    # Dialogue in one scene can agree with itself for a few windows; next to in-sync matches it's only worth a listen
-    doubtful = [
-        c for c in clusters if DIALOGUE[0] <= c[2] <= DIALOGUE[1] and _in_sync_nearby(t, matched, c[0], c[1], pieces)
-    ]
-    offsync = [c for c in clusters if c not in doubtful]
-    far = active & (glob.scores >= CONFIDENT) & (np.abs(offsets) > LOCAL_REACH)
-    for i0, i1 in _runs(far):
-        if i1 - i0 >= 2 and np.ptp(offsets[i0:i1]) <= 0.020:
-            offsync.append((float(t[i0]), float(t[i1 - 1]), float(np.median(offsets[i0:i1])), int(i1 - i0)))
-    in_cluster = np.zeros(len(t), dtype=bool)
+    matched = w.matched
+    confident = matched & (w.scores >= CONFIDENT)
+    signed = w.residuals[confident if confident.any() else matched] * 1000
+    in_band = (w.residuals >= DIALOGUE[0]) & (w.residuals <= DIALOGUE[1])
+    dialogue = w.active & (w.scores >= MATCH) & in_band
+    offsync, doubtful = _off_clusters(w, pieces)
+    in_cluster = np.zeros(len(w.times), dtype=bool)
     for start, end, residual, _ in offsync + doubtful:
-        in_cluster |= (t >= start) & (t <= end) & (np.abs(res - residual) <= CLUSTER_TOLERANCE)
-    outliers = active & (sc >= CONFIDENT) & (np.abs(res) > NEAR_ZERO) & ~dialogue & ~in_cluster
+        near = np.abs(w.residuals - residual) <= CLUSTER_TOLERANCE
+        in_cluster |= (w.times >= start) & (w.times <= end) & near
+    outliers = np.flatnonzero(w.off & (w.scores >= CONFIDENT) & ~dialogue & ~in_cluster)
 
-    half = WINDOW / 2
-    uncovered = []
-    for i0, i1 in _runs(active & ~matched):
-        a, b = float(t[i0] - half + HOP / 2), float(t[i1 - 1] + half - HOP / 2)
-        if b - a >= UNCOVERED:
-            uncovered.append((max(0.0, a), b))
-
-    messages: list[str] = []
-    if not matched.any():
-        verdict = "fail"
-        messages.append("no window matches the target at offset 0")
-    elif offsync:
-        verdict = "fail"
-        messages.append("part of the dub is consistently off; edit the plan's offsets there")
-    elif abs(bias_ms) > MAX_BIAS_MS:
-        verdict = "warn"
-        late = "late" if bias_ms < 0 else "early"
-        messages.append(f"the whole dub is about {abs(bias_ms):.0f} ms {late} (a muxing or encoder delay?)")
-    elif median_ms > 10 or outliers.any() or doubtful:
-        verdict = "warn"
-    else:
-        verdict = "pass"
-    return VerifyReport(
-        verdict=verdict,
-        median_ms=median_ms,
-        max_ms=max_ms,
-        bias_ms=bias_ms,
+    report = VerifyReport(
+        verdict="pass",
+        median_ms=float(np.median(np.abs(signed))) if len(signed) else float("nan"),
+        max_ms=float(np.abs(signed).max()) if len(signed) else float("nan"),
+        bias_ms=float(np.median(signed)) if len(signed) else float("nan"),
         confident=int(confident.sum()),
         matched=int(matched.sum()),
-        active=int(active.sum()),
-        windows=len(t),
-        coverage=float(matched.sum() / max(1, active.sum())),
-        uncovered=uncovered,
-        offsync=sorted(offsync),
-        doubtful=sorted(doubtful),
-        outliers=[(float(t[i]), float(res[i]), float(sc[i])) for i in np.where(outliers)[0]],
+        active=int(w.active.sum()),
+        windows=len(w.times),
+        coverage=float(matched.sum() / max(1, w.active.sum())),
+        uncovered=_uncovered(w),
+        offsync=offsync,
+        doubtful=doubtful,
+        outliers=[(float(w.times[i]), float(w.residuals[i]), float(w.scores[i])) for i in outliers],
         dialogue=int(dialogue.sum()),
-        messages=messages,
-        times=t.tolist(),
-        residuals=res.tolist(),
-        scores=sc.tolist(),
+        times=w.times.tolist(),
+        residuals=w.residuals.tolist(),
+        scores=w.scores.tolist(),
     )
+    _judge(report)
+    return report
+
+
+def _measure(matcher: Matcher, dub: Features, delay: float, progress: Callable[[float], None] | None) -> _Windows:
+    """Match every window of the dub, whose decoded second 0 plays `delay` seconds after the target's."""
+    track = offset_track(matcher, dub, WINDOW, HOP, progress=progress)
+    starts, m = track.starts, track.window_frames
+    residuals, scores = local_residuals(matcher, dub, starts, m, delay)
+    k = (starts[:, None] + np.arange(0, m, 10)[None, :]).clip(0, dub.n_frames - 1)
+    return _Windows(
+        times=track.times + delay,
+        residuals=np.where(scores > -1.0, residuals - delay, 0.0),
+        scores=scores,
+        wide_offsets=track.offsets - delay,
+        wide_scores=track.scores,
+        active=(dub.env_db[k] > ACTIVE_DB).mean(axis=1) >= 0.9,
+    )
+
+
+def _off_clusters(w: _Windows, pieces: list[tuple[float, float]] | None) -> tuple[list[Cluster], list[Cluster]]:
+    """
+    Stretches agreeing on a non-zero offset: the ones out of sync, and the doubtful ones.
+
+    The dialogue match wanders and rarely forms a crisp cluster, but in one scene it can agree with itself for a few
+    windows; next to in-sync matches that's only worth a listen.
+    """
+    offsync: list[Cluster] = []
+    doubtful: list[Cluster] = []
+    for c in _crisp_clusters(w.times, w.residuals, w.scores, w.off & (w.scores >= CLUSTER_SCORE)):
+        in_band = DIALOGUE[0] <= c[2] <= DIALOGUE[1]
+        harmless = in_band and _in_sync_nearby(w.times, w.matched, c[0], c[1], pieces)
+        (doubtful if harmless else offsync).append(c)
+    far = w.active & (w.wide_scores >= CONFIDENT) & (np.abs(w.wide_offsets) > LOCAL_REACH)
+    for i0, i1 in _runs(far):
+        offsets = w.wide_offsets[i0:i1]
+        if i1 - i0 >= 2 and np.ptp(offsets) <= 0.020:
+            offsync.append((float(w.times[i0]), float(w.times[i1 - 1]), float(np.median(offsets)), int(i1 - i0)))
+    return sorted(offsync), doubtful
+
+
+def _uncovered(w: _Windows) -> list[tuple[float, float]]:
+    """Stretches of at least `UNCOVERED` seconds with sound but no match at offset 0."""
+    margin = (WINDOW - HOP) / 2
+    out = []
+    for i0, i1 in _runs(w.active & ~w.matched):
+        start, end = float(w.times[i0] - margin), float(w.times[i1 - 1] + margin)
+        if end - start >= UNCOVERED:
+            out.append((max(0.0, start), end))
+    return out
+
+
+def _judge(report: VerifyReport) -> None:
+    """Set the report's verdict and the messages explaining it."""
+    if not report.matched:
+        report.verdict = "fail"
+        report.messages.append("no window matches the target at offset 0")
+    elif report.offsync:
+        report.verdict = "fail"
+        report.messages.append("part of the dub is consistently off; edit the plan's offsets there")
+    elif abs(report.bias_ms) > MAX_BIAS_MS:
+        report.verdict = "warn"
+        late = "late" if report.bias_ms < 0 else "early"
+        report.messages.append(
+            f"the whole dub is about {abs(report.bias_ms):.0f} ms {late} (a muxing or encoder delay?)"
+        )
+    elif report.median_ms > 10 or report.outliers or report.doubtful:
+        report.verdict = "warn"

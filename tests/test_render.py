@@ -307,6 +307,14 @@ def test_verify_hears_a_late_dub(tmp_path: Path) -> None:
     assert verify(a, both, dub_track=0).verdict == "pass"
 
 
+@pytest.mark.parametrize("name", ["codec", "fill", "default", "pitch"])
+def test_unknown_option_is_an_error(tmp_path: Path, name: str) -> None:
+    plan = plan_for(tmp_path / "target.mkv", tmp_path / "donor.mkv", 1.0, 1.0, [Segment(0.0, 1.0, 0.0)], 1.0)
+    options = RenderOptions(**{name: "typo"})
+    with pytest.raises(RenderError, match=f"unknown {name} 'typo'"):
+        render(plan, tmp_path / "target.mkv", tmp_path / "donor.mkv", tmp_path / "synced.mkv", options)
+
+
 def test_output_must_be_matroska(tmp_path: Path) -> None:
     plan = plan_for(tmp_path / "target.flac", tmp_path / "donor.flac", 1.0, 1.0, [Segment(0.0, 1.0, 0.0)], 1.0)
     with pytest.raises(RenderError, match="Matroska"):

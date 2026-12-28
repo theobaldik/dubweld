@@ -30,7 +30,8 @@ class Level:
     A candidate offset (seconds) seen in several windows.
 
     `crispness` is the share of nearby matches (±150 ms) that sit within ±10 ms of it: about 1 for the music and
-    effects, low for the loose dialogue cluster.
+    effects, low for the loose dialogue cluster. `av_error` is how far (s) its audio-video difference is from the other
+    crisp levels', None when not measured.
     """
 
     offset: float
@@ -42,13 +43,15 @@ class Level:
     last: float
     support: float
     dropped: str = ""
+    av_error: float | None = None
 
     @property
     def quality(self) -> float:
         return self.crispness * self.support
 
 
-def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+def weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    """The value at half of the total weight."""
     order = np.argsort(values)
     cum = np.cumsum(weights[order])
     return float(values[order][np.searchsorted(cum, cum[-1] / 2)])
@@ -65,9 +68,9 @@ def find_levels(track: OffsetTrack) -> list[Level]:
         if used[i]:
             continue
         near = (s >= SEED_SCORE) & (np.abs(o - o[i]) <= TOLERANCE) & ~used
-        center = _weighted_median(o[near], s[near])
+        center = weighted_median(o[near], s[near])
         near = (s >= SEED_SCORE) & (np.abs(o - center) <= TOLERANCE)
-        center = _weighted_median(o[near], s[near])
+        center = weighted_median(o[near], s[near])
         used |= near
         centers.append(center)
     # Centers come strongest seed first: a weaker one close by must not take the stronger one's place
@@ -81,7 +84,7 @@ def find_levels(track: OffsetTrack) -> list[Level]:
         seeds_n = int(np.sum(members & (s >= SEED_SCORE)))
         if members.sum() < MIN_MEMBERS or seeds_n == 0:
             continue
-        candidates.append((_weighted_median(o[members], s[members]), members, seeds_n))
+        candidates.append((weighted_median(o[members], s[members]), members, seeds_n))
     levels: list[Level] = []
     candidates.sort(key=lambda x: -np.sum(s[x[1]]))
     # Windows a stronger level explains are no sign of looseness: a donor edit of one frame put two crisp levels 34-49
@@ -106,15 +109,13 @@ def find_levels(track: OffsetTrack) -> list[Level]:
     return levels
 
 
-def prune_levels(levels: list[Level], av_consistency: dict[int, float] | None = None) -> list[Level]:
+def prune_levels(levels: list[Level]) -> list[Level]:
     """
     Drop loose levels that compete with a crisper one up to 0.6 s away, and levels with less than half its quality;
     prefer crispness over window count. A level must survive every rival in reach; two crisp levels apart in time
-    both stay.
+    both stay. Between two crisp (or two loose) levels, the one the video disagrees with by > 0.1 s more (`av_error`)
+    loses.
 
-    :param av_consistency: optional per-level distance (s) of its audio-video offset difference from the other
-        crisp levels'; between two crisp (or two loose) levels, the one the video disagrees with by > 0.1 s more
-        loses
     :return: the kept levels; dropped ones are marked in place (`dropped`)
     """
     kept: list[Level] = []
@@ -128,11 +129,9 @@ def prune_levels(levels: list[Level], av_consistency: dict[int, float] | None = 
             loses = (lv.crispness < CRISP and lv.crispness <= rival.crispness) or lv.quality < 0.5 * rival.quality
             # Video only settles contests crispness cannot: the donor's A/V sync itself varies by 0.2 s
             same_kind = (lv.crispness >= CRISP) == (rival.crispness >= CRISP)
-            if av_consistency is not None and same_kind:
-                a = av_consistency.get(id(lv))
-                b = av_consistency.get(id(rival))
-                if a is not None and b is not None and abs(a - b) > 0.1:
-                    loses = a > b
+            if same_kind and lv.av_error is not None and rival.av_error is not None:
+                if abs(lv.av_error - rival.av_error) > 0.1:
+                    loses = lv.av_error > rival.av_error
             if loses:
                 lv.dropped = f"loose cluster next to {rival.offset:+.3f} s"
                 break

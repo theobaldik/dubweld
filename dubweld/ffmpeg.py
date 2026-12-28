@@ -43,14 +43,14 @@ def _tail(data: bytes, lines: int = 8) -> str:
     return "\n".join(data.decode(errors="replace").strip().splitlines()[-lines:])
 
 
-def run(cmd: list[str], binary: bool = False) -> str | bytes:
+def run(cmd: list[str]) -> str:
     """
-    Run `cmd` and return its stdout.
+    Run `cmd` and return its stdout as text.
 
     :raises ToolError: when the executable is missing or exits non-zero
     """
     out, _ = run_logged(cmd)
-    return out if binary else out.decode(errors="replace")
+    return out.decode(errors="replace")
 
 
 def run_logged(cmd: list[str]) -> tuple[bytes, bytes]:
@@ -71,115 +71,26 @@ def run_logged(cmd: list[str]) -> tuple[bytes, bytes]:
     return proc.stdout, proc.stderr
 
 
-def audio_args(
-    path: Path,
-    audio_index: int,
-    start: float | None = None,
-    duration: float | None = None,
+def _decoder_args(
+    path: Path, audio_index: int, sample_rate: int, channels: int, filters: str | None, tools: Tools, skip: int
 ) -> list[str]:
-    """Input arguments selecting one audio stream, optionally seeking (accurately) before decoding."""
-    args: list[str] = []
-    if start is not None and start > 0:
-        args += ["-ss", f"{start:.6f}"]
-    if duration is not None:
-        args += ["-t", f"{duration:.6f}"]
-    return args + ["-i", str(path), "-map", f"0:a:{audio_index}", "-vn", "-sn", "-dn"]
-
-
-def decode_pcm(
-    path: Path,
-    audio_index: int,
-    sample_rate: int,
-    channels: int | None = 1,
-    filters: str | None = None,
-    start: float | None = None,
-    duration: float | None = None,
-    tools: Tools | None = None,
-    skip: int = 0,
-) -> np.ndarray:
-    """
-    Decode one audio stream to float32 PCM in memory.
-
-    :param channels: output channel count; None keeps the stream's own
-    :param skip: samples (at the stream's own rate) to drop from the start, see `AudioStream.untrimmed_priming`
-    :return: shape (samples,) for mono, (samples, channels) otherwise
-    """
-    tools = tools or Tools()
-    cmd = [tools.ffmpeg, "-nostdin", "-v", "error", *audio_args(path, audio_index, start, duration)]
-    filters = _with_skip(filters, skip, start)
+    if skip > 0:
+        # First in the chain, so it counts samples at the stream's own rate
+        filters = f"atrim=start_sample={skip}" + (f",{filters}" if filters else "")
+    cmd = [tools.ffmpeg, "-nostdin", "-v", "error", "-i", str(path), "-map", f"0:a:{audio_index}", "-vn", "-sn", "-dn"]
     if filters:
         cmd += ["-af", filters]
-    if channels is not None:
-        cmd += ["-ac", str(channels)]
-    cmd += ["-ar", str(sample_rate), "-f", "f32le", "-acodec", "pcm_f32le", "-"]
-    raw = run(cmd, binary=True)
-    data = np.frombuffer(raw, dtype="<f4")
-    if channels == 1:
-        return data.copy()
-    n_ch = channels or _channel_count(data, path, audio_index, tools)
-    return data[: len(data) // n_ch * n_ch].reshape(-1, n_ch).copy()
+    return cmd + ["-ac", str(channels), "-ar", str(sample_rate), "-f", "f32le", "-acodec", "pcm_f32le", "-"]
 
 
-def _channel_count(_data: np.ndarray, path: Path, audio_index: int, tools: Tools) -> int:
-    out = run(
-        [
-            tools.ffprobe,
-            "-v",
-            "error",
-            "-select_streams",
-            f"a:{audio_index}",
-            "-show_entries",
-            "stream=channels",
-            "-of",
-            "csv=p=0",
-            str(path),
-        ]
-    )
-    return int(str(out).strip().splitlines()[0])
-
-
-def _with_skip(filters: str | None, skip: int, start: float | None) -> str | None:
-    if skip <= 0:
-        return filters
-    if start:
-        raise ValueError("skipping priming samples only works when decoding from the start")
-    # First in the chain, so it counts samples at the stream's own rate
-    return f"atrim=start_sample={skip}" + (f",{filters}" if filters else "")
-
-
-def gray_frames(
-    path: Path, video_index: int, width: int = 32, height: int = 18, tools: Tools | None = None
-) -> np.ndarray:
+def decode_pcm(path: Path, audio_index: int, sample_rate: int, tools: Tools | None = None, skip: int = 0) -> np.ndarray:
     """
-    Decode a video stream to tiny grayscale frames, one per source frame.
+    Decode one audio stream to mono float32 PCM in memory.
 
-    :return: uint8 array of shape (frames, height * width)
+    :param skip: samples (at the stream's own rate) to drop from the start, see `AudioStream.untrimmed_priming`
     """
-    tools = tools or Tools()
-    cmd = [
-        tools.ffmpeg,
-        "-nostdin",
-        "-v",
-        "error",
-        "-i",
-        str(path),
-        "-map",
-        f"0:v:{video_index}",
-        "-an",
-        "-sn",
-        "-dn",
-        "-vf",
-        f"scale={width}:{height}:flags=area,format=gray",
-        "-fps_mode",
-        "passthrough",
-        "-f",
-        "rawvideo",
-        "-",
-    ]
-    raw = run(cmd, binary=True)
-    frame = width * height
-    data = np.frombuffer(raw, dtype=np.uint8)
-    return data[: len(data) // frame * frame].reshape(-1, frame).copy()
+    raw, _ = run_logged(_decoder_args(path, audio_index, sample_rate, 1, None, tools or Tools(), skip))
+    return np.frombuffer(raw, dtype="<f4").copy()
 
 
 def open_decoder(
@@ -188,8 +99,6 @@ def open_decoder(
     sample_rate: int,
     channels: int,
     filters: str | None = None,
-    start: float | None = None,
-    duration: float | None = None,
     tools: Tools | None = None,
     skip: int = 0,
 ) -> subprocess.Popen:
@@ -198,12 +107,7 @@ def open_decoder(
 
     :param skip: samples (at the stream's own rate) to drop from the start, see `AudioStream.untrimmed_priming`
     """
-    tools = tools or Tools()
-    cmd = [tools.ffmpeg, "-nostdin", "-v", "error", *audio_args(path, audio_index, start, duration)]
-    filters = _with_skip(filters, skip, start)
-    if filters:
-        cmd += ["-af", filters]
-    cmd += ["-ac", str(channels), "-ar", str(sample_rate), "-f", "f32le", "-acodec", "pcm_f32le", "-"]
+    cmd = _decoder_args(path, audio_index, sample_rate, channels, filters, tools or Tools(), skip)
     log.debug("decode: %s", " ".join(cmd))
     try:
         return _popen(cmd, stdout=subprocess.PIPE)

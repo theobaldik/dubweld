@@ -16,7 +16,7 @@ from dubweld.errors import DubweldError
 from dubweld.ffmpeg import Tools
 from dubweld.plan import Plan
 from dubweld.ratio import parse_ratio
-from dubweld.render import CODECS, RenderOptions, check_output, render
+from dubweld.render import CODECS, DEFAULTS, FILLS, PITCHES, RenderOptions, check_output, render
 from dubweld.report import write_report
 from dubweld.verify import VerifyReport, verify
 
@@ -111,7 +111,7 @@ def _render_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--name", default="", help='track name of the dub (default "Dub")')
     g.add_argument(
         "--fill",
-        choices=("silence", "original"),
+        choices=FILLS,
         default="silence",
         help="what plays where the donor has nothing (default silence)",
     )
@@ -119,14 +119,14 @@ def _render_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--bitrate", default="", help="dub bitrate (default 192k for aac, 128k for opus)")
     g.add_argument(
         "--default",
-        choices=("original", "dub"),
+        choices=DEFAULTS,
         default="original",
         dest="default_track",
         help="which audio track is flagged default (default original)",
     )
     g.add_argument(
         "--pitch",
-        choices=("shift", "keep"),
+        choices=PITCHES,
         default="shift",
         help="shift: resample, undoing a PAL pitch rise (default); keep: time-stretch",
     )

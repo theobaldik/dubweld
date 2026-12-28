@@ -5,8 +5,30 @@ on:
     branches:
       - "**"
   pull_request:
+  # The release workflow runs these before it publishes
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.8"
+          python-version: "3.14"
+          enable-cache: true
+
+      - run: uv sync
+
+      - run: uv run black --check .
+
+      - run: uv run mypy
+
   tests:
     runs-on: ubuntu-latest
     strategy:

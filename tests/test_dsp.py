@@ -208,14 +208,17 @@ class TestLevels:
         # A real release: the video favored loose clusters 0.18-0.27 s off; the donor's A/V sync varies by that much
         crisp = Level(offset=4.138, members=13, seeds=9, crispness=0.87, median_score=0.54, first=0, last=1, support=7)
         loose = Level(offset=3.956, members=8, seeds=4, crispness=0.30, median_score=0.49, first=0, last=1, support=4)
-        kept = prune_levels([crisp, loose], {id(crisp): 0.18, id(loose): 0.0})
+        crisp.av_error, loose.av_error = 0.18, 0.0
+        kept = prune_levels([crisp, loose])
         assert kept == [crisp]
 
     def test_video_settles_two_crisp_levels(self) -> None:
         a = Level(offset=6.05, members=9, seeds=6, crispness=0.9, median_score=0.6, first=0, last=1, support=6)
         b = Level(offset=6.27, members=8, seeds=6, crispness=0.9, median_score=0.6, first=0, last=1, support=5)
-        assert prune_levels([a, b], {id(a): 0.01, id(b): 0.22}) == [a]
-        assert len(prune_levels([a, b], {id(a): 0.01, id(b): 0.05})) == 2
+        a.av_error, b.av_error = 0.01, 0.22
+        assert prune_levels([a, b]) == [a]
+        b.av_error = 0.05
+        assert len(prune_levels([a, b])) == 2
 
     def test_viterbi_ignores_single_window_flips(self) -> None:
         scores = np.array([[0.6, 0.1]] * 10 + [[0.1, 0.6]] + [[0.6, 0.1]] * 10 + [[0.1, 0.7]] * 10)

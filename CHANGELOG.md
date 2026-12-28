@@ -6,10 +6,12 @@
 
 - **Breaking:** `dubweld analyze` no longer overwrites an existing plan, which may be edited by hand; pass `--force`
 - Raise `ProbeError` instead of `ToolError` for a file ffprobe can't read, as documented
+- Limit the feature cache to 1 GB, dropping the least recently used entries
 
 ### Added
 
 - Add `ToolError.returncode`, the exit code of the failed tool
+- Add `RenderOptions.validate`, which `render` calls
 
 ### Fixed
 
@@ -25,6 +27,7 @@
 - Reject plans with times that are not finite numbers, and report files that are no plan as `PlanError`
 - Create missing folders for the plan and report, and report file errors without a traceback
 - Show mkvmerge's error messages
+- Raise `RenderError` for an unknown `pitch` or `default` in `RenderOptions` instead of ignoring it
 
 ## [0.1.0] - 2026-11-23
 

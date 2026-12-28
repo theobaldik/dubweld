@@ -1,6 +1,7 @@
 """Plan files, ffprobe parsing, video helpers and cut evidence."""
 
 import json
+import os
 import subprocess
 from fractions import Fraction
 from pathlib import Path
@@ -230,6 +231,25 @@ def test_damaged_cache_entry_is_rebuilt(tmp_path: Path, damage: bytes) -> None:
     next(tmp_path.glob("*.npz")).write_bytes(damage)
     assert load().n_frames == 5 and load().n_frames == 5
     assert len(made) == 2
+
+
+def test_cache_drops_the_least_recently_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def load(name: str) -> None:
+        cache.features(tmp_path / name, 0, 1, 1.0, tmp_path, lambda: Features(np.ones((32, 5)), np.zeros(5)))
+
+    def entry(name: str) -> Path:
+        return tmp_path / f"features-{cache._key(tmp_path / name, 0, 1, 1.0)}.npz"
+
+    (tmp_path / "notes.npz").write_bytes(b"x" * 5000)
+    for age, name in ((300, "a"), (200, "b"), (100, "c")):
+        load(name)
+        used = entry(name).stat().st_mtime - age
+        os.utime(entry(name), (used, used))
+    load("a")
+    monkeypatch.setattr(cache, "MAX_BYTES", 3 * entry("a").stat().st_size)
+    load("d")
+    assert [entry(n).exists() for n in "abcd"] == [True, False, True, True]
+    assert (tmp_path / "notes.npz").exists()
 
 
 @needs_ffmpeg
