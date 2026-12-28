@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0] - 2026-12-28
 
 ### Changed
 
@@ -12,6 +12,8 @@
 
 - Add `ToolError.returncode`, the exit code of the failed tool
 - Add `RenderOptions.validate`, which `render` calls
+- Record cuts found by comparing the videos (`frames` evidence) and each level's audio-video error (`av_error`) in the
+  plan
 
 ### Fixed
 
@@ -48,4 +50,5 @@ _Initial release._
 - Use dubweld as a Python library: `analyze`, `render`, `verify` and an editable `Plan`
 - Map times between the two releases with `Plan.to_target` and `Plan.to_donor`, for example to retime subtitles
 
+[0.2.0]: https://github.com/theobaldik/dubweld/releases/tag/v0.2.0
 [0.1.0]: https://github.com/theobaldik/dubweld/releases/tag/v0.1.0

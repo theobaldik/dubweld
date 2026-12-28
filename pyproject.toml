@@ -1,6 +1,6 @@
 [project]
 name = "dubweld"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lay a dubbed audio track from one release of a video onto another release, lip-synced"
 readme = "README.md"
 license = "MIT"
