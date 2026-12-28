@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from dubweld.ffmpeg import Tools, run
+from dubweld.errors import ToolError
+from dubweld.ffmpeg import Tools, run, run_logged
 from dubweld.probe import MediaInfo
 
 log = logging.getLogger(__name__)
@@ -94,6 +96,21 @@ class VideoReader:
         pts = self.video.start_time + (first + np.arange(len(frames))) / fps
         return Clip(frames=frames.copy(), times=(pts - self.audio_start) * self.scale)
 
+    def keyframes(self) -> Clip:
+        """Only the keyframes of the whole file: several times faster than decoding every frame."""
+        # showinfo logs the timestamps, which raw video can't carry
+        cmd = [self.tools.ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-v", "info", "-skip_loop_filter", "all"]
+        cmd += ["-skip_frame", "nokey", "-copyts", "-i", str(self.path), "-map", f"0:v:{self.video.video_index}"]
+        cmd += ["-an", "-sn", "-dn"]
+        cmd += ["-vf", f"scale={WIDTH}:{HEIGHT}:flags=area,format=gray,showinfo=checksum=0"]
+        cmd += ["-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+        raw, logged = run_logged(cmd)
+        pts = np.array([float(x) for x in re.findall(rb"pts_time:\s*(-?[\d.]+)", logged)])
+        frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, WIDTH * HEIGHT)
+        if len(frames) != len(pts):
+            raise ToolError(f"{len(frames)} keyframes but {len(pts)} timestamps in {self.path.name}")
+        return Clip(frames=frames, times=(pts - self.audio_start) * self.scale)
+
 
 def black_runs(clip: Clip, frame_duration: float) -> list[Run]:
     """Runs of at least `MIN_BLACK_FRAMES` frames with mean luma below `BLACK_LUMA`."""
@@ -109,7 +126,8 @@ def black_runs(clip: Clip, frame_duration: float) -> list[Run]:
     ]
 
 
-def _normalize(frames: np.ndarray) -> np.ndarray:
+def normalize_frames(frames: np.ndarray) -> np.ndarray:
+    """Zero-mean, unit-length frames, so a dot product is their correlation; flat frames become zero."""
     f = frames.astype(np.float32)
     f -= f.mean(axis=1, keepdims=True)
     norm = np.linalg.norm(f, axis=1, keepdims=True)
@@ -120,7 +138,7 @@ def scene_cuts(clip: Clip) -> list[float]:
     """Times of hard cuts: consecutive frames whose correlation drops below `SCENE_CUT_CORRELATION`."""
     if len(clip) < 2:
         return []
-    f = _normalize(clip.frames)
+    f = normalize_frames(clip.frames)
     corr = np.einsum("ij,ij->i", f[:-1], f[1:])
     bright = (clip.frames.mean(axis=1) >= BLACK_LUMA)[1:] & (clip.frames.mean(axis=1) >= BLACK_LUMA)[:-1]
     return [float(clip.times[i + 1]) for i in np.where((corr < SCENE_CUT_CORRELATION) & bright)[0]]
@@ -134,8 +152,8 @@ def match_offset(donor: Clip, target: Clip, center: float, radius: float, step: 
     """
     if len(donor) < MATCH_BLOCK or len(target) < MATCH_BLOCK:
         return None
-    df = _normalize(donor.frames)
-    tf = _normalize(target.frames)
+    df = normalize_frames(donor.frames)
+    tf = normalize_frames(target.frames)
     usable = np.isfinite(df).all(axis=1) & (np.abs(df).sum(axis=1) > 0)
     if usable.sum() < MATCH_BLOCK:
         return None

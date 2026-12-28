@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Find segments without music or effects by comparing the videos: an extended cut with many short inserts played out of
+  sync from the start
+
 ## [0.1.0] - 2026-11-23
 
 _Initial release._

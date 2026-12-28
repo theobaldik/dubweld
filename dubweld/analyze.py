@@ -4,22 +4,23 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
 
 from dubweld import cache
+from dubweld.align import Join, Stretch, find_stretches, settle
 from dubweld.cuts import localize
 from dubweld.errors import AnalysisError, ToolError
 from dubweld.features import FRAME_RATE, SAMPLE_RATE, T0, Features, compute_features, stretch
 from dubweld.ffmpeg import Tools, decode_pcm
 from dubweld.levels import COMPETE_DISTANCE, CRISP, Level, find_levels, prune_levels, runs_of, viterbi
-from dubweld.plan import Cut, InputRef, Plan, Segment, mmss
+from dubweld.plan import Cut, Evidence, InputRef, Plan, Segment, mmss
 from dubweld.probe import MediaInfo, probe
 from dubweld.ratio import choose_ratio
-from dubweld.video import VideoReader, match_offset
-from dubweld.xcorr import DECIMATION, Matcher, OffsetTrack, offset_track, scores_at_offset
+from dubweld.video import Clip, VideoReader, match_offset
+from dubweld.xcorr import DECIMATION, Matcher, OffsetTrack, offset_track, parabolic, scores_at_offset
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +34,12 @@ VIDEO_MIN_CORRELATION = 0.6
 EDGE_WINDOW = 4.0
 EDGE_HOP = 1.0
 EDGE_MIN = 6.0
+# The donor's audio-video sync error stays well below this; a larger difference is another segment
+SAME_SEGMENT = 1.0
+# How far from the expected offset a video segment's own music and effects may put it: dialogue is 0.1 s or more away
+SYNC_REACH = 0.1
+# Two frames: the videos leave no doubt about a cut placed this well
+CUT_SLACK = 0.09
 
 
 @dataclass
@@ -44,7 +51,8 @@ class AnalyzeOptions:
     :param donor_track: audio stream of the donor holding the dub, counted the same way
     :param ratio: donor-to-target speed ratio (target time = donor time × ratio + offset), or None to choose a
         standard one automatically
-    :param use_video: use the videos to place cuts and settle ambiguous offsets; never changes an offset by itself
+    :param use_video: use the videos to place cuts, settle ambiguous offsets and find segments without music or effects,
+        whose offsets then come from the videos
     :param max_offset: only search offsets within ± this many seconds (faster on long files)
     :param cache_dir: where decoded features are cached, keyed by file size and modification time; None disables
         the cache
@@ -118,6 +126,26 @@ class _Video:
     def offset_of(self, times: list[float], audio_offset: float) -> float | None:
         values = [v for v in (self.offset_at(t - VIDEO_CLIP / 2, audio_offset) for t in times) if v is not None]
         return float(np.median(values)) if values else None
+
+
+@dataclass
+class _Piece:
+    """
+    A donor stretch at one offset, before its cuts are placed; all times are stretched donor seconds.
+
+    `start` to `end` is what it claims, `first` to `last` what its matches confirm. `times` are good places to compare
+    the videos; `cut` leads to the next piece when the pictures already place it.
+    """
+
+    offset: float
+    windows: int
+    start: float
+    end: float
+    first: float
+    last: float
+    times: list[float] = field(default_factory=list)
+    video_offset: float | None = None
+    cut: Cut | None = None
 
 
 def _level_times(track: OffsetTrack, offset: float, idx: np.ndarray | None = None, n: int = 3) -> list[float]:
@@ -212,63 +240,54 @@ def analyze(
     level_scores = np.stack([scores_at_offset(matcher, donor, track, lv.offset) for lv in kept], axis=1)
     runs = runs_of(viterbi(level_scores), level_scores, track, kept)
 
-    offsets: list[float] = []
-    counts: list[int] = []
-    spans: list[tuple[float, float]] = []  # stretched donor seconds each run claims, before cut placement
-    level_times: list[list[float]] = []
+    pieces: list[_Piece] = []
     for r in runs:
         idx = np.arange(r.i0, r.i1 + 1)
         off, n = _refine_offset(track, idx, kept[r.level].offset)
-        offsets.append(off)
-        counts.append(n)
-        spans.append((float(track.times[r.i0]), float(track.times[r.i1])))
-        level_times.append(_level_times(track, off, idx, n=2))
+        first, last = (float(track.times[r.confident[k]]) for k in (0, -1)) if r.confident else (0.0, donor.duration)
+        start, end = float(track.times[r.i0]), float(track.times[r.i1])
+        pieces.append(_Piece(off, n, start, end, first, last, times=_level_times(track, off, idx, n=2)))
+    levels += _add_edges(pieces, matcher, donor, options.max_offset)
 
-    for at_end in (False, True):
-        j = len(runs) - 1 if at_end else 0
-        conf = runs[j].confident
-        edge_from = track.times[conf[-1]] if at_end else 0.0
-        edge_to = donor.duration if at_end else track.times[conf[0]]
-        edge = _edge_level(matcher, donor, edge_from, edge_to, offsets[j], at_end, options.max_offset)
-        if edge is None:
-            continue
-        log.info(
-            "short segment at the %s: %+.3f s (%d windows of %.0f s)",
-            "end" if at_end else "start",
-            edge.offset,
-            edge.members,
-            EDGE_WINDOW,
-        )
-        levels.append(edge)
-        if at_end:
-            spans[j] = (spans[j][0], float(edge_from))
-            offsets.append(edge.offset)
-            counts.append(edge.members)
-            spans.append((edge.first, donor.duration))
-            level_times.append([edge.first, edge.last])
-        else:
-            spans[0] = (float(edge_to), spans[0][1])
-            offsets.insert(0, edge.offset)
-            counts.insert(0, edge.members)
-            spans.insert(0, (0.0, edge.last))
-            level_times.insert(0, [edge.first, edge.last])
-
-    video_offsets: list[float | None] = []
-    for times, off in zip(level_times, offsets):
-        video_offsets.append(video.offset_of(times, off) if video else None)
+    warnings = [
+        f"offset {lv.offset:+.3f} s is a loose match (crispness {lv.crispness:.2f})"
+        for lv in kept
+        if lv.crispness < 0.5
+    ]
+    if video:
+        stretches, joins = _video_stretches(video, pieces, options.max_offset, step("video"))
+        if stretches:
+            by_video = _pieces_from_video(stretches, joins, matcher, donor, track, levels)
+            if by_video:
+                pieces = by_video
+                unheard = sum(not p.windows for p in pieces)
+                warnings = []
+                if unheard:
+                    warnings.append(
+                        f"{unheard} of {len(pieces)} segments have too little music to check their offset and were "
+                        "placed by the videos; listen to a few"
+                    )
+                levels += _add_edges(pieces, matcher, donor, options.max_offset)
+            else:
+                warnings.append(
+                    f"the videos show {len(stretches)} segments, but no music or effects confirm the donor's "
+                    "audio-video sync; segments may be missing"
+                )
+        for p in pieces:
+            if p.video_offset is None:
+                p.video_offset = video.offset_of(p.times, p.offset)
 
     cuts: list[Cut] = []
-    for j in range(len(offsets) - 1):
-        (start0, end0), (start1, end1) = spans[j], spans[j + 1]
-        boundary = (end0 + start1) / 2
-        lo = max(start0, boundary - CHANGEPOINT_REACH)
-        drop = max(0.0, offsets[j] - offsets[j + 1])
-        hi = min(end1 + drop, boundary + CHANGEPOINT_REACH + drop)
-        shifts = [
-            v - o for v, o in ((video_offsets[j], offsets[j]), (video_offsets[j + 1], offsets[j + 1])) if v is not None
-        ]
-        av_shift = float(np.mean(shifts)) if shifts else 0.0
-        cut = localize(matcher, donor, offsets[j], offsets[j + 1], lo, hi, video.b if video else None, av_shift)
+    for p, q in zip(pieces, pieces[1:]):
+        cut = p.cut
+        if cut is None:
+            boundary = (p.end + q.start) / 2
+            lo = max(p.start, boundary - CHANGEPOINT_REACH)
+            drop = max(0.0, p.offset - q.offset)
+            hi = min(q.end + drop, boundary + CHANGEPOINT_REACH + drop)
+            shifts = [x.video_offset - x.offset for x in (p, q) if x.video_offset is not None]
+            av_shift = float(np.mean(shifts)) if shifts else 0.0
+            cut = localize(matcher, donor, p.offset, q.offset, lo, hi, video.b if video else None, av_shift)
         cuts.append(cut)
         log.info(
             "cut at %s: %+.3f -> %+.3f s (%s, %s)",
@@ -279,7 +298,7 @@ def analyze(
             cut.evidence[0].kind,
         )
 
-    segments = _segments(offsets, counts, video_offsets, cuts, donor, a_ref.duration)
+    segments = _segments(pieces, cuts, donor, a_ref.duration)
     plan = Plan(
         target=a_ref,
         donor=b_ref,
@@ -303,12 +322,183 @@ def analyze(
             plan.warnings.append(
                 f"the cut at {mmss(c.target_time)} is a guess; listen there and edit the plan if needed"
             )
-    for lv in kept:
-        if lv.crispness < 0.5:
-            plan.warnings.append(f"offset {lv.offset:+.3f} s is a loose match (crispness {lv.crispness:.2f})")
+    plan.warnings += warnings
     plan.normalize()
     plan.validate()
     return plan
+
+
+def _add_edges(pieces: list[_Piece], matcher: Matcher, donor: Features, max_offset: float | None) -> list[Level]:
+    """Look for a short segment before the first and after the last piece, add them in place, return their levels."""
+    found: list[Level] = []
+    for at_end in (False, True):
+        near = pieces[-1 if at_end else 0]
+        t0, t1 = (near.last, donor.duration) if at_end else (0.0, near.first)
+        edge = _edge_level(matcher, donor, t0, t1, near.offset, at_end, max_offset)
+        if edge is None:
+            continue
+        log.info(
+            "short segment at the %s: %+.3f s (%d windows of %.0f s)",
+            "end" if at_end else "start",
+            edge.offset,
+            edge.members,
+            EDGE_WINDOW,
+        )
+        found.append(edge)
+        start, end = (edge.first, donor.duration) if at_end else (0.0, edge.last)
+        piece = _Piece(edge.offset, edge.members, start, end, edge.first, edge.last, times=[edge.first, edge.last])
+        if at_end:
+            near.end = near.last
+            pieces.append(piece)
+        else:
+            near.start = near.first
+            pieces.insert(0, piece)
+    return found
+
+
+def _video_stretches(
+    video: _Video, pieces: list[_Piece], max_offset: float | None, progress: Callable[[float], None] | None
+) -> tuple[list[Stretch], list[Join]]:
+    """
+    Every segment the videos show and the joins between them, when the audio missed one of them altogether; else
+    nothing.
+
+    A segment full of dialogue has no window that matches, so the audio alone can't tell it is missing.
+    """
+    try:
+        keys = video.a.keyframes()
+        if progress:
+            progress(0.4)
+        frames = video.b.clip(0.0, video.b.duration * video.b.scale)
+        if progress:
+            progress(1.0)
+    except ToolError as e:
+        log.warning("cannot compare the videos: %s", e)
+        return [], []
+    stretches = find_stretches(keys, frames, video.a.frame_duration)
+    if max_offset is not None:
+        stretches = [s for s in stretches if abs(s.offset) <= max_offset]
+    missing = [s for s in stretches if all(abs(s.offset - p.offset) > SAME_SEGMENT for p in pieces)]
+    if not missing:
+        return [], []
+    for s in missing:
+        log.info(
+            "the videos show a segment the audio missed: %+.3f s at %s (%d keyframes)",
+            s.offset,
+            mmss(s.start + s.offset),
+            s.frames,
+        )
+    found, joins = [stretches[0]], []
+    for nxt in stretches[1:]:
+        prev = found[-1]
+        try:
+            part = video.a.clip(prev.end + prev.offset - 0.5, nxt.start + nxt.offset + 0.5)
+        except ToolError as e:
+            log.warning("cannot read the target's video near %s: %s", mmss(prev.end + prev.offset), e)
+            part = Clip(keys.frames[:0], keys.times[:0])
+        between, more = settle(frames, part, prev, nxt, video.a.frame_duration)
+        found += [*between, nxt]
+        joins += more
+    return found, joins
+
+
+def _pieces_from_video(
+    stretches: list[Stretch],
+    joins: list[Join],
+    matcher: Matcher,
+    donor: Features,
+    track: OffsetTrack,
+    levels: list[Level],
+) -> list[_Piece]:
+    """
+    Turn the videos' segments into pieces at audio offsets; empty when no crisp level tells how far the donor's audio
+    is from its video.
+
+    Every offset is the video's minus that sync error, unless the segment's own music and effects say it better.
+    """
+    own: list[Level | None] = []
+    for s in stretches:
+        inside = [
+            lv
+            for lv in levels
+            if lv.crispness >= CRISP
+            and abs(lv.offset - s.offset) <= COMPETE_DISTANCE
+            and s.start <= (lv.first + lv.last) / 2 <= s.end
+        ]
+        own.append(max(inside, key=lambda lv: lv.quality, default=None))
+    known = sorted((s.offset - lv.offset, lv.quality) for s, lv in zip(stretches, own) if lv)
+    if not known:
+        return []
+    weights = np.cumsum([q for _, q in known])
+    sync = known[int(np.searchsorted(weights, weights[-1] / 2))][0]
+    log.info("the donor's audio is %+.0f ms from its video", sync * 1000)
+
+    pieces: list[_Piece] = []
+    for s, lv in zip(stretches, own):
+        near = _level_near(matcher, donor, track, s.offset - sync, s.start + sync, s.end + sync)
+        # Crisp dialogue must not win over music at the expected offset, but with none there the audio is right
+        level = near or lv
+        offset = level.offset if level else s.offset - sync
+        shift = s.offset - offset
+        start, end = s.start + shift, s.end + shift
+        pieces.append(_Piece(offset, level.members if level else 0, start, end, start, end, video_offset=s.offset))
+    for p, q, join in zip(pieces, pieces[1:], joins):
+        p.cut = _cut_from_video(p, q, join, matcher, donor)
+    return pieces
+
+
+def _level_near(
+    matcher: Matcher, donor: Features, track: OffsetTrack, offset: float, t0: float, t1: float
+) -> Level | None:
+    """The crisp level within `SYNC_REACH` of `offset` among the windows inside donor [t0, t1], or None."""
+    m = track.window_frames
+    half = m / FRAME_RATE / 2
+    idx = np.flatnonzero((track.times - half >= t0 - 0.5) & (track.times + half <= t1 + 0.5))
+    reach = int(np.ceil(SYNC_REACH * FRAME_RATE))
+    center = int(round(offset * FRAME_RATE))
+    times, offsets, scores = [], [], []
+    for i in idx:
+        start = int(track.starts[i])
+        lags = start + center + np.arange(-reach, reach + 1)
+        if lags[0] < 0 or lags[-1] > matcher.n - m:
+            continue
+        v = matcher.ncc(donor.bands[:, start : start + m], lags)
+        k = int(np.argmax(v))
+        if not 0 < k < len(v) - 1:
+            continue
+        delta, peak = parabolic(v[k - 1], v[k], v[k + 1])
+        times.append(track.times[i])
+        offsets.append((lags[k] + delta - start) / FRAME_RATE)
+        scores.append(peak)
+    if not times:
+        return None
+    local = OffsetTrack(np.array(times), np.array(offsets), np.array(scores), np.zeros(len(times), dtype=int), m)
+    return next((lv for lv in find_levels(local) if lv.crispness >= CRISP), None)
+
+
+def _cut_from_video(p: _Piece, q: _Piece, join: Join, matcher: Matcher, donor: Features) -> Cut:
+    """The cut between two pieces the videos follow frame by frame; the audio only decides what the pictures leave open."""
+    drop = max(0.0, p.offset - q.offset)
+    sync_p, sync_q = (x.video_offset - x.offset if x.video_offset is not None else 0.0 for x in (p, q))
+    last = join.last + sync_p
+    first = join.first + sync_q - drop
+    if first - last <= CUT_SLACK:
+        t, confidence = (first + last) / 2, "high"
+        detail = "both videos match frame by frame up to here"
+    else:
+        cut = localize(matcher, donor, p.offset, q.offset, last, first + drop)
+        t, confidence = float(np.clip(cut.donor_time, last, first)), "medium"
+        detail = f"{first - last:.1f} s of donor footage around here is not in the target"
+    at = t + p.offset
+    return Cut(
+        target_time=at,
+        donor_time=t,
+        offset_before=p.offset,
+        offset_after=q.offset,
+        confidence=confidence,
+        evidence=[Evidence("frames", at, detail)],
+        search=(min(last, first) + p.offset, max(last, first) + p.offset),
+    )
 
 
 def _edge_level(
@@ -381,23 +571,15 @@ def _av_consistency(levels: list[Level], track: OffsetTrack, video: _Video) -> d
     return out
 
 
-def _segments(
-    offsets: list[float],
-    counts: list[int],
-    video_offsets: list[float | None],
-    cuts: list[Cut],
-    donor: Features,
-    a_duration: float,
-) -> list[Segment]:
-    donor_end = donor.duration
+def _segments(pieces: list[_Piece], cuts: list[Cut], donor: Features, a_duration: float) -> list[Segment]:
     segments: list[Segment] = []
-    for j, off in enumerate(offsets):
-        b0 = 0.0 if j == 0 else cuts[j - 1].donor_time + max(0.0, offsets[j - 1] - off)
-        b1 = donor_end if j == len(offsets) - 1 else cuts[j].donor_time
-        a0, a1 = max(0.0, b0 + off), min(a_duration, b1 + off)
+    for j, p in enumerate(pieces):
+        b0 = 0.0 if j == 0 else cuts[j - 1].donor_time + max(0.0, pieces[j - 1].offset - p.offset)
+        b1 = donor.duration if j == len(pieces) - 1 else cuts[j].donor_time
+        a0, a1 = max(0.0, b0 + p.offset), min(a_duration, b1 + p.offset)
         if a1 - a0 <= 0.0:
             continue
         segments.append(
-            Segment(target_start=a0, target_end=a1, offset=off, windows=counts[j], video_offset=video_offsets[j])
+            Segment(target_start=a0, target_end=a1, offset=p.offset, windows=p.windows, video_offset=p.video_offset)
         )
     return segments

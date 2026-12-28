@@ -193,6 +193,7 @@ def make_release(
     silence: list[tuple[float, float]] | None = None,
     video: bool = False,
     seed: int = 1,
+    talk: list[tuple[float, float]] | None = None,
 ) -> Release:
     """
     Build A (FLAC in MKV) and B (AAC 44.1 kHz in MP4, `ratio` times faster).
@@ -201,9 +202,12 @@ def make_release(
     :param extra: B-only material (seconds) inserted before piece index -> length (offset goes down after it)
     :param silence: A-time ranges silenced in both releases (a cut inside one has no audio signal)
     :param video: also give both files a tiny video with black frames at B's cuts
+    :param talk: A-time ranges with dialogue only: no music or effects for the audio to match on
     """
     extra = extra or {}
     bed = music_and_effects(a_duration, SR, seed)
+    for s0, s1 in talk or []:
+        bed[int(s0 * SR) : int(s1 * SR)] = 0
     a_pcm = bed + dialogue(a_duration, SR, seed + 10)
     for s0, s1 in silence or []:
         a_pcm[int(s0 * SR) : int(s1 * SR)] = 0

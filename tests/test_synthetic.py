@@ -99,6 +99,34 @@ def test_video_pins_the_cut(tmp_path: Path) -> None:
         assert seg.video_offset == pytest.approx(seg.offset, abs=0.05)
 
 
+@pytest.fixture(scope="module")
+def talk(tmp_path_factory: pytest.TempPathFactory) -> Release:
+    pieces = [(0.0, 60.0), (70.0, 110.0), (125.0, 190.0)]
+    tmp = tmp_path_factory.mktemp("talk")
+    return make_release(tmp, pieces, a_duration=195.0, video=True, seed=9, talk=[(58.0, 127.0)])
+
+
+class TestSegmentWithoutMusic:
+    """The middle segment is all dialogue: no audio window matches there, only the pictures show it."""
+
+    def test_the_videos_find_it(self, talk: Release) -> None:
+        plan = analyze(talk.a, talk.b, AnalyzeOptions())
+        assert len(plan.segments) == 3, plan.describe()
+        for seg, (_, _, off) in zip(plan.segments, talk.truth):
+            # Without music the offset is as exact as a video frame
+            tolerance = OFFSET_TOLERANCE if seg.windows else 0.045
+            assert seg.offset == pytest.approx(off, abs=tolerance), plan.describe()
+        assert plan.segments[0].windows and plan.segments[2].windows
+        for cut, b_cut in zip(plan.cuts, talk.cuts_b):
+            assert cut.evidence[0].kind == "frames"
+            assert cut.donor_time == pytest.approx(b_cut, abs=CUT_TOLERANCE), plan.describe()
+        assert any("placed by the videos" in w for w in plan.warnings)
+
+    def test_audio_alone_misses_it(self, talk: Release) -> None:
+        plan = analyze(talk.a, talk.b, AnalyzeOptions(use_video=False))
+        assert len(plan.segments) == 2, plan.describe()
+
+
 def test_no_speed_change(tmp_path: Path) -> None:
     rel = make_release(tmp_path, [(5.0, 120.0)], a_duration=125.0, ratio=1.0, seed=8)
     plan = analyze(rel.a, rel.b, AnalyzeOptions())

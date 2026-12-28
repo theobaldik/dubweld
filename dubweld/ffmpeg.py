@@ -49,6 +49,16 @@ def run(cmd: list[str], binary: bool = False) -> str | bytes:
 
     :raises ToolError: when the executable is missing or exits non-zero
     """
+    out, _ = run_logged(cmd)
+    return out if binary else out.decode(errors="replace")
+
+
+def run_logged(cmd: list[str]) -> tuple[bytes, bytes]:
+    """
+    Run `cmd` and return its stdout and stderr.
+
+    :raises ToolError: when the executable is missing or exits non-zero
+    """
     log.debug("run: %s", " ".join(cmd))
     try:
         proc = subprocess.run(cmd, capture_output=True, check=False)
@@ -56,7 +66,7 @@ def run(cmd: list[str], binary: bool = False) -> str | bytes:
         raise ToolError(f"{cmd[0]} not found; install it or put it on PATH") from e
     if proc.returncode != 0:
         raise ToolError(f"{Path(cmd[0]).name} failed ({proc.returncode}):\n{_tail(proc.stderr)}")
-    return proc.stdout if binary else proc.stdout.decode(errors="replace")
+    return proc.stdout, proc.stderr
 
 
 def audio_args(

@@ -83,8 +83,9 @@ class Evidence:
     """
     One clue to where a cut is.
 
-    :param kind: `black` (a fade to black in the donor's video), `scene` (a scene cut), `silence`, `audio` (where the
-        matches change) or `midpoint` (no clue: the middle of the search range)
+    :param kind: `frames` (where the two videos stop matching), `black` (a fade to black in the donor's video), `scene`
+        (a scene cut), `silence`, `audio` (where the matches change) or `midpoint` (no clue: the middle of the search
+        range)
     :param target_time: where the clue puts the cut, target seconds
     :param detail: a human-readable description
     """
@@ -103,7 +104,8 @@ class Cut:
     :param donor_time: the same point in stretched donor time (donor seconds × ratio)
     :param offset_before: offset of the earlier segment, seconds
     :param offset_after: offset of the later segment, seconds
-    :param confidence: `high` (video black), `medium` (scene cut, silence, a sharp audio change) or `low` (a guess)
+    :param confidence: `high` (video black, or matching frames on both sides), `medium` (scene cut, silence, a sharp
+        audio change) or `low` (a guess)
     :param evidence: the clues found, strongest first
     :param search: the target-time range searched for the cut, seconds
     """

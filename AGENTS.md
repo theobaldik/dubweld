@@ -19,8 +19,8 @@
 - `tests/conftest.py` generates releases: `music_and_effects()` (the shared bed), `dialogue()` (different per
   release, with random syllable lengths: a periodic envelope correlates between the two dubs and biases matches by
   several ms), and `make_release()`, which cuts, speeds up (44.1 kHz AAC donor), adds donor-only material, silences
-  ranges in both mixes and optionally adds tiny FFV1 videos with black frames at the cuts. `Release.truth` holds the
-  true `(a_start, a_end, offset)` per segment.
+  ranges in both mixes, leaves only dialogue in others (`talk`) and optionally adds tiny FFV1 videos with black frames
+  at the cuts. `Release.truth` holds the true `(a_start, a_end, offset)` per segment.
 - `tests/test_real.py` is marked `real` and runs one case per set of real files in `$DUBWELD_DATA` or the repo root:
   `target<id>.<ext>` and `donor<id>.<ext>`, plus optionally `synced<id>.<ext>`, a hand-made checked result with the
   dub as its last audio stream. `<id>` is anything shared by a set (`target.mkv`, `target1.mkv`, `target-2.mp4`, ...)
@@ -44,9 +44,10 @@
 | `xcorr.py` | `Matcher`: normalized cross-correlation of windows against the whole target. Coarse: decimated ×4 and projected on the target's top 12 principal components, top 5 peaks. Fine: exact NCC within ±12 frames (per-band `np.correlate`), parabolic sub-frame step |
 | `ratio.py` | standard ratio candidates (frame-rate quotient first), flatness and drift scoring, free-form fallback (used only when clearly flatter than the best standard ratio) |
 | `levels.py` | tight clusters (`find_levels`), crisp-vs-loose pruning (`prune_levels`), `viterbi`, `runs_of`, `changepoint` (with a dropped-material model for down-jumps) |
-| `video.py` | `VideoReader` decodes short ranges as 32×18 gray frames; black runs, scene cuts, time-based frame matching |
+| `video.py` | `VideoReader` decodes short ranges, or all keyframes, as 32×18 gray frames; black runs, scene cuts, time-based frame matching |
+| `align.py` | places the donor by its pictures: target keyframes against every donor frame → `Stretch`es (`find_stretches`), then frame by frame to the cuts and short pieces between (`settle`) |
 | `cuts.py` | `localize()`: changepoint range, then video black → scene cut → silence → audio, with evidence and confidence |
-| `analyze.py` | `analyze()` orchestrates everything into a `Plan`; a second look at the donor's unmatched head and tail with 4 s windows finds short end segments (a closing jingle) |
+| `analyze.py` | `analyze()` orchestrates everything into a `Plan`; a second look at the donor's unmatched head and tail with 4 s windows finds short end segments (a closing jingle). When the videos show a segment the audio missed, all pieces are rebuilt from the videos (`_pieces_from_video`) |
 | `plan.py` | `Plan` / `Segment` / `Cut` / `Evidence` / `Gap` / `InputRef`, JSON save/load, `to_target` / `to_donor` time mapping, the text summary |
 | `render.py` | streaming render (`_Tape` readers, raised-cosine crossfades), encode, mux |
 | `verify.py` | local ±1 s residuals of the rendered track, crisp non-zero clusters (= out of sync; sparser agreement counts outside the dialogue band, only a warning near matches at 0 inside it), coverage |
@@ -69,6 +70,10 @@ math may keep short `a` / `b` names (`a_info`, `fb`, `off_a`).
 - **Video never overrules crispness.** The audio-video check only settles contests between two crisp (or two loose)
   levels, and only crisp levels vote on what the A/V difference should be: on a real release the video sided with loose
   clusters in three segments.
+- **The videos take over only when the audio missed a whole segment** (`SAME_SEGMENT`, 1 s from every audio offset): an
+  extended cut with 18 cuts had crisp music in two of its 19 segments, and the audio alone found 4 segments and
+  started the dub 14 s off. Smaller differences are the donor's A/V sync error and change nothing. Even then the offsets are the video's
+  minus that error, measured on crisp levels, and a segment's own crisp level wins.
 - **Snapping beats a noisy drift.** Drift measured between a few sparse windows is noisy (2 ms over 40 s is 5×10⁻⁵);
   keep the standard ratio unless the free-form estimate has clearly more flat windows.
 - **Flatness, not the score, rejects chance matches.** The ratio counts windows from score 0.4 (`ratio.CONFIDENT`):
@@ -96,8 +101,8 @@ math may keep short `a` / `b` names (`a_info`, `fb`, `off_a`).
   reports a start time of -21 ms) where ffmpeg 9 drops them: every decode passes
   `AudioStream.untrimmed_priming` as `skip`, start times come from `AudioStream.first_sample_time`, video seeks
   subtract `MediaInfo.start_time`, and the ffmpeg fallback mux uses `-copyts`. CI runs ffmpeg 8 and catches a miss.
-- **Final offsets come from audio.** Video only places cuts and settles contested levels: the donor's own A/V sync can
-  be off by 0.2–0.36 s and change mid-file.
+- **Final offsets come from audio.** Video only places cuts, settles contested levels and finds segments without
+  music: the donor's own A/V sync can be off by 0.2–0.36 s and change mid-file.
 - Never re-encode video; never touch the inputs; `render()` leaves no partial output behind.
 
 ## Conventions

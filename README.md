@@ -55,6 +55,9 @@ between the mixes. The matches are accurate to about a millisecond.
    with 4 s windows, which finds a closing jingle a few seconds long. A cut is first narrowed by an audio
    changepoint, then pinned by the strongest clue in that range: a fade to black in the donor's video, a scene cut,
    silence. Each cut records its evidence and confidence.
+   A segment that is all dialogue has nothing for the audio to match, so dubweld also compares the two videos. When
+   they show a segment the audio missed (typical of an extended cut), it follows the pictures frame by frame from cut
+   to cut, and corrects for the donor's own audio-video sync error where there is music to measure it.
 4. **Render.** The donor is resampled (not time-stretched), which also undoes a PAL speed-up's pitch rise. Each
    segment is placed at its offset with 30 ms crossfades, and the gaps are filled with silence or the target's own
    audio. The donor is decoded in one sequential pass, never seeked, so placement is sample-accurate.
@@ -93,7 +96,7 @@ Analysis options:
 |---------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------|
 | `--target-track N`, `--donor-track N` | audio stream of the target / donor, counted among audio streams (default 0)                                                                      |
 | `--ratio R`                           | `auto` (default), `pal` (25/23.976), `pal24` (25/24), `ntsc` (24/23.976), `1`, any of them with `-inv`, a number, or a fraction like `25/23.976` |
-| `--no-video`                          | don't use the videos to place cuts                                                                                                               |
+| `--no-video`                          | don't use the videos to place cuts or find segments                                                                                              |
 | `--max-offset S`                      | only search offsets within ±S seconds (faster on long files)                                                                                     |
 
 Render options:

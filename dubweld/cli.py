@@ -101,7 +101,7 @@ def _analyze_args(p: argparse.ArgumentParser) -> None:
         help="speed ratio donor->target: auto (default), pal (25/23.976), pal24 (25/24), ntsc (24/23.976), "
         "1, an -inv variant, a number or a fraction",
     )
-    g.add_argument("--no-video", action="store_true", help="do not use the videos to place cuts")
+    g.add_argument("--no-video", action="store_true", help="do not use the videos to place cuts or find segments")
     g.add_argument("--max-offset", type=float, metavar="S", help="only search offsets within ±S seconds (faster)")
 
 
