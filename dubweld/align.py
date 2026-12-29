@@ -124,6 +124,33 @@ def find_stretches(keys: Clip, donor: Clip, frame: float) -> list[Stretch]:
         del found[bad if found[bad].frames < found[bad + 1].frames else bad + 1]
 
 
+def drift(keys: Clip, donor: Clip, stretches: list[Stretch], frame: float) -> float:
+    """
+    How fast (seconds per second) the pictures run away from `stretches`: near 0 under the right speed ratio.
+
+    Each keyframe is found again within a few frames of where its stretch puts it.
+    """
+    near = np.arange(-4, 5) * frame
+    dt: list[float] = []
+    do: list[float] = []
+    for s in stretches:
+        idx = np.flatnonzero((keys.times >= s.start + s.offset) & (keys.times <= s.end + s.offset))
+        if len(idx) < MIN_KEYFRAMES:
+            continue
+        kf = normalize_frames(keys.frames[idx])
+        at = np.stack([_sample(donor, keys.times[idx] - s.offset + d, frame) for d in near], axis=1)
+        corr = np.einsum("ij,ikj->ik", kf, normalize_frames(donor.frames[at.ravel()]).reshape(*at.shape, -1))
+        corr[at < 0] = -1.0
+        best = at[np.arange(len(idx)), corr.argmax(axis=1)]
+        ok = corr.max(axis=1) >= KEYFRAME_MATCH
+        t, o = keys.times[idx][ok], (keys.times[idx] - donor.times[best])[ok]
+        if len(t):
+            dt += list(t - t.mean())
+            do += list(o - o.mean())
+    x, y = np.array(dt), np.array(do)
+    return float(x @ y / (x @ x)) if len(x) and x @ x > 0 else 0.0
+
+
 def _reach(match: np.ndarray) -> int:
     """How many leading entries belong to a run of matches with at most `MAX_MISSES` misses in a row."""
     good = np.flatnonzero(match)

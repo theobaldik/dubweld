@@ -345,13 +345,13 @@ def build_html(plan: Plan, report: VerifyReport | None = None) -> str:
     if plan.candidates:
         rows = "".join(
             f"<tr><td>{_esc(c['name'])}</td><td>{c['ratio']:.10f}</td><td>{c['flat']}</td><td>{c['confident']}</td>"
-            f"<td>{c['slope']:+.1e}</td></tr>"
+            f"<td>{c.get('frames', 0)}</td><td>{c['slope']:+.1e}</td></tr>"
             for c in plan.candidates
         )
         parts += [
             "<h2>Speed ratios tried</h2>",
             '<div class="card scroll"><table><tr><th>name</th><th>ratio</th><th>flat windows</th>'
-            f"<th>confident windows</th><th>drift</th></tr>{rows}</table></div>",
+            f"<th>confident windows</th><th>matching keyframes</th><th>drift</th></tr>{rows}</table></div>",
         ]
     if plan.warnings:
         parts.append(

@@ -20,9 +20,9 @@ segments (target time):
    4    20:52.7 - 21:36.9    offset   +8.6356 s  (donor 19:53.1 - 20:35.5)
 
 cuts (listen around these):
-     4:37.0  +1.544 -> +4.007  target has 2.46 s extra, filled  [high; black: donor fades to black 0.54 s at 4:36.5]
-    11:37.9  +4.007 -> +6.270  target has 2.26 s extra, filled  [high; black: donor fades to black 0.75 s at 11:37.2]
-    20:50.4  +6.270 -> +8.636  target has 2.37 s extra, filled  [high; black: donor fades to black 0.67 s at 20:49.7]
+     4:37.0  +1.544 -> +4.007  target has 2.46 s extra, filled  [high; black: both videos are black 4:36.5 - 4:37.1; the sound changes over here]
+    11:37.9  +4.007 -> +6.270  target has 2.26 s extra, filled  [high; black: both videos are black 11:37.2 - 11:38.0; the sound changes over here]
+    20:50.4  +6.270 -> +8.636  target has 2.37 s extra, filled  [high; black: both videos are black 20:49.7 - 20:50.5; the sound changes over here]
 
 verification: PASS
   39 of 316 audible windows match at offset 0 (±40 ms); 18 confident ones: median 0.9 ms, max 3.1 ms, bias +0.8 ms
@@ -36,28 +36,28 @@ evidence, and the verification.
 
 A dub keeps the original **music and effects** (M&E): only the dialogue is replaced. dubweld matches the two
 releases on that shared M&E, using language-agnostic band-energy features that ignore loudness and EQ differences
-between the mixes. The matches are accurate to about a millisecond.
+between the mixes. The matches are accurate to about a millisecond. The two videos show where
+the releases differ.
 
 1. **Speed ratio.** dubweld tries the ratio implied by the frame rates first (25 vs 23.976 fps means a PAL speed-up),
-   then the other standard ratios. It picks the one under which confident matches stay flat and don't drift (PAL
-   and 25/24 differ by only 0.1%). It never settles for
-   a loose estimate: being 3×10⁻⁴ off drifts 0.3 s over an episode. A free-form estimate is used only when no
-   standard ratio fits, and dubweld warns loudly when that happens.
-2. **Offsets.** It slides 8 s windows of the donor over the whole target (normalized cross-correlation, coarse to
-   fine, sub-frame accurate), then looks for *levels*: tight clusters (±10 ms) of high-scoring windows. The dubbed
-   dialogue roughly lines up with the original dialogue and forms a second, looser cluster 0.2–0.3 s away, sometimes
-   with *more* windows than the true level. dubweld prefers crispness over window count; the video only breaks
-   ties between equally crisp levels. A donor edit of a single frame (a 40 ms step) shows up as two levels, and
-   neither makes the other look loose.
-3. **Segments and cuts.** A Viterbi pass assigns every window to a level. Offsets may jump up (the target has extra
-   material, left as a gap), jump down (the donor has extra material, which is dropped) or return to an earlier
-   level. There is no limit on jump size or segment length: the donor's unmatched start and end get a second look
-   with 4 s windows, which finds a closing jingle a few seconds long. A cut is first narrowed by an audio
-   changepoint, then pinned by the strongest clue in that range: a fade to black in the donor's video, a scene cut,
-   silence. Each cut records its evidence and confidence.
-   A segment that is all dialogue has nothing for the audio to match, so dubweld also compares the two videos. When
-   they show a segment the audio missed (typical of an extended cut), it follows the pictures frame by frame from cut
-   to cut, and corrects for the donor's own audio-video sync error where there is music to measure it.
+   then the other standard ratios, and picks the one under which the pictures of both videos line up without drifting
+   (PAL and 25/24 differ by only 0.1%). It never settles for a loose estimate: being 3×10⁻⁴ off drifts 0.3 s over an
+   episode.
+2. **Segments.** The target's keyframes are looked up among all of the donor's frames, which shows every stretch the two
+   share and every edit between them, down to a few frames. Offsets may jump up (the target has extra material, left
+   as a gap) or down (the donor has extra material, which is dropped). There is no limit on jump size or segment length.
+3. **Offsets and cuts.** The pictures only say roughly where the sound belongs: a donor's audio is often 0.2 s off its own
+   video. The exact offset of each segment comes from the waveforms, where shared music and effects match to the
+   millisecond and two dubs of a line never do. A segment without any gets the video's offset, corrected by what its
+   neighbors show. A cut is followed frame by frame from both sides; in the black between two scenes the sound decides,
+   so a tune ends before the cut and the next scene starts after it. A cut of a fraction
+   of a second within a scene moves to a pause nearby, which is stretched over the gap, so no word is muted. Each cut
+   records its evidence and confidence.
+
+   Without usable videos (or with `--no-video`) the audio does it all: 8 s windows of the donor slide over the whole
+   target, tight clusters (±10 ms) of high-scoring windows become *levels*, and the looser cluster that dubbed dialogue
+   forms 0.2–0.3 s away is ignored. The ratio is then the one that keeps the matches flat, and cuts go where the matches
+   change, at a silence if there is one. This misses segments that are all dialogue.
 4. **Render.** The donor is resampled (not time-stretched), which also undoes a PAL speed-up's pitch rise. Each
    segment is placed at its offset with 30 ms crossfades, and the gaps are filled with silence or the target's own
    audio. The donor is decoded in one sequential pass, never seeked, so placement is sample-accurate.
@@ -96,7 +96,7 @@ Analysis options:
 |---------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------|
 | `--target-track N`, `--donor-track N` | audio stream of the target / donor, counted among audio streams (default 0)                                                                      |
 | `--ratio R`                           | `auto` (default), `pal` (25/23.976), `pal24` (25/24), `ntsc` (24/23.976), `1`, any of them with `-inv`, a number, or a fraction like `25/23.976` |
-| `--no-video`                          | don't use the videos to place cuts or find segments                                                                                              |
+| `--no-video`                          | don't compare the videos; use the audio alone                                                                                                    |
 | `--max-offset S`                      | only search offsets within ±S seconds (faster on long files)                                                                                     |
 
 Render options:

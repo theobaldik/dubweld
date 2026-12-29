@@ -84,7 +84,7 @@ class Evidence:
     """
     One clue to where a cut is.
 
-    :param kind: `frames` (where the two videos stop matching), `black` (a fade to black in the donor's video), `scene`
+    :param kind: `frames` (where the two videos stop matching), `black` (a fade to black in the donor's video, or in both), `scene`
         (a scene cut), `silence`, `audio` (where the matches change) or `midpoint` (no clue: the middle of the search
         range)
     :param target_time: where the clue puts the cut, target seconds
@@ -109,6 +109,8 @@ class Cut:
         audio change) or `low` (a guess)
     :param evidence: the clues found, strongest first
     :param search: the target-time range searched for the cut, seconds
+    :param stretch: seconds of the pause around the cut played on both sides of it, so that a small gap is filled with
+        the pause's own sound
     """
 
     target_time: float
@@ -118,6 +120,7 @@ class Cut:
     confidence: str
     evidence: list[Evidence] = field(default_factory=list)
     search: tuple[float, float] = (0.0, 0.0)
+    stretch: float = 0.0
 
     @property
     def jump(self) -> float:

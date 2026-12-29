@@ -134,7 +134,7 @@ class TestSegmentWithoutMusic:
             assert seg.offset == pytest.approx(off, abs=tolerance), plan.describe()
         assert plan.segments[0].windows and plan.segments[2].windows
         for cut, b_cut in zip(plan.cuts, talk.cuts_b):
-            assert cut.evidence[0].kind == "frames"
+            assert cut.evidence[0].kind == "black"
             assert cut.donor_time == pytest.approx(b_cut, abs=CUT_TOLERANCE), plan.describe()
         assert any("placed by the videos" in w for w in plan.warnings)
 
@@ -158,3 +158,15 @@ class TestShortTail:
         rel = make_release(tmp_path_factory.mktemp("tail"), [(0, 100), (102.7, 110)], a_duration=113, seed=7)
         plan = analyze(rel.a, rel.b, AnalyzeOptions(cache_dir=None))
         check_plan(plan, rel)
+
+
+def test_video_reveals_a_small_cut(tmp_path: Path) -> None:
+    """The donor lacks 0.4 s in the middle of a scene: too little for the audio's levels, plain in the pictures."""
+    rel = make_release(tmp_path, [(0.0, 60.0), (60.4, 130.0)], a_duration=135.0, video=True, seed=12)
+    plan = analyze(rel.a, rel.b, AnalyzeOptions())
+    assert [s.offset for s in plan.segments] == pytest.approx([0.0, 0.4], abs=OFFSET_TOLERANCE)
+    # In a pause of the dub nearby, if there is one
+    cut = plan.cuts[0]
+    assert cut.donor_time == pytest.approx(rel.cuts_b[0], abs=4.0), plan.describe()
+    gap = plan.segments[1].target_start - plan.segments[0].target_end
+    assert gap == pytest.approx(0.4 - cut.stretch, abs=OFFSET_TOLERANCE)

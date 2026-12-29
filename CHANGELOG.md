@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Compare the videos on every run, unless `--no-video` is given: they choose the speed ratio, find every segment and
+  bound its cuts, and the audio sets the offsets
+- Measure offsets on the waveforms of the shared music and effects, exact to a millisecond
+
+### Added
+
+- Record how many keyframes match under each speed ratio (`frames`) in the plan and the report
+
+### Fixed
+
+- Choose the right speed ratio for dialogue-heavy episodes, which drifted or were off throughout
+- Find donor cuts of a few frames, which left the dub up to half a second off until the next cut
+- Place cuts where the sound changes over instead of the middle of the black, so music ends before the cut and the
+  next scene's sounds start after it, and a line running over the scene's end stays whole
+- Move cuts of a fraction of a second to a pause nearby and stretch it over the gap (`Cut.stretch`), instead of muting
+  a word
+
 ## [0.2.0] - 2026-12-28
 
 ### Changed

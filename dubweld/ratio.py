@@ -8,8 +8,10 @@ from fractions import Fraction
 
 import numpy as np
 
+from dubweld.align import drift, find_stretches
 from dubweld.errors import AnalysisError
 from dubweld.features import Features, stretch
+from dubweld.video import BLACK_LUMA, Clip
 from dubweld.xcorr import Matcher, OffsetTrack, ProgressFn, offset_track
 
 log = logging.getLogger(__name__)
@@ -30,6 +32,12 @@ SPARSE_HOP = 6.0
 # |relative drift| a snapped ratio may leave: 5e-5 is 3 ms per minute
 MAX_SLOPE = 5e-5
 MIN_FLAT = 4
+# The pictures settle the ratio when this share of the target's keyframes is found under it, without drifting more
+# than 1e-4 (PAL and 25/24 differ by 1e-3)
+MIN_COVERAGE = 0.5
+MAX_VIDEO_DRIFT = 1e-4
+# A wrong ratio breaks the footage into many stretches, each a few frames from the next
+STRETCH_COST = 5
 
 _WRONG_INPUTS = (
     "are these two releases of the same video, and is the audio track right (--target-track / --donor-track)?"
@@ -38,13 +46,17 @@ _WRONG_INPUTS = (
 
 @dataclass
 class Candidate:
-    """One ratio tried, with how many confident windows had flat neighbors under it."""
+    """
+    One ratio tried: how many confident windows had flat neighbors under it, or how many keyframes of the target the
+    donor's pictures matched (`frames`).
+    """
 
     name: str
     ratio: float
     flat: int = 0
     confident: int = 0
     slope: float = 0.0
+    frames: int = 0
 
 
 @dataclass
@@ -202,6 +214,36 @@ def choose_ratio(
     )
     log.warning(warning)
     return RatioChoice(ratio=estimate.ratio, name="estimated", method="estimated", candidates=cands, warning=warning)
+
+
+def ratio_from_video(
+    keys: Clip, donor: Clip, frame: float, fps_a: Fraction | None, fps_b: Fraction | None
+) -> RatioChoice | None:
+    """
+    The standard ratio under which the pictures line up, or None when they settle nothing.
+
+    Thousands of frames tell neighboring ratios apart where an episode full of dialogue has a few noisy windows.
+
+    :param keys: the target's keyframes
+    :param donor: every frame of the donor, on its own clock
+    :param frame: the target's frame duration, seconds
+    """
+    cands = candidates(fps_a, fps_b)
+    scores = []
+    for cand in cands:
+        clip = Clip(donor.frames, donor.times * cand.ratio)
+        stretches = find_stretches(keys, clip, frame)
+        cand.frames = sum(s.frames for s in stretches)
+        cand.slope = drift(keys, clip, stretches, frame)
+        scores.append(cand.frames - STRETCH_COST * len(stretches))
+        log.debug(
+            "ratio %s: %d keyframes in %d stretches, drift %.1e", cand.name, cand.frames, len(stretches), cand.slope
+        )
+    best = cands[int(np.argmax(scores))]
+    bright = int(np.sum(keys.frames.mean(axis=1) >= BLACK_LUMA)) if len(keys) else 0
+    if best.frames < max(MIN_FLAT, MIN_COVERAGE * bright) or abs(best.slope) > MAX_VIDEO_DRIFT:
+        return None
+    return RatioChoice(ratio=best.ratio, name=best.name, method="snapped", candidates=cands)
 
 
 def _best_standard(

@@ -47,7 +47,7 @@ def _decimate(bands: np.ndarray, factor: int) -> np.ndarray:
     return bands[:, :n].reshape(bands.shape[0], -1, factor).mean(axis=2)
 
 
-def _fast_len(n: int) -> int:
+def fast_len(n: int) -> int:
     """Smallest 2^a * 3^b * 5^c >= n, a size pocketfft handles quickly."""
     best = 1 << max(0, (n - 1).bit_length())
     p5 = 1
@@ -90,7 +90,7 @@ class Matcher:
         self.n_coarse: int = coarse.shape[1]
         energy_c = np.einsum("bn,bn->n", coarse, coarse, dtype=np.float64)
         self._cum_coarse: np.ndarray = np.concatenate([[0.0], np.cumsum(energy_c)])
-        self.nfft: int = _fast_len(self.n_coarse)
+        self.nfft: int = fast_len(self.n_coarse)
         self._spec: np.ndarray = np.fft.rfft(coarse, n=self.nfft, axis=1).astype(np.complex64)
 
     def _seg_energy(self, cum: np.ndarray, positions: np.ndarray, length: int) -> np.ndarray:

@@ -11,16 +11,17 @@ import numpy as np
 
 from dubweld import cache
 from dubweld.cuts import localize
-from dubweld.errors import AnalysisError
+from dubweld.errors import AnalysisError, ToolError
 from dubweld.features import SAMPLE_RATE, Features, compute_features, stretch
 from dubweld.ffmpeg import Tools, decode_pcm
 from dubweld.levels import COMPETE_DISTANCE, CRISP, Level, find_levels, prune_levels
 from dubweld.pieces import Piece, add_edges, level_times, pieces_from_audio
 from dubweld.plan import Cut, InputRef, Plan, Segment, mmss
 from dubweld.probe import MediaInfo, probe
-from dubweld.ratio import choose_ratio
-from dubweld.rebuild import missed_segments, pieces_from_video
+from dubweld.ratio import choose_ratio, ratio_from_video
+from dubweld.rebuild import Footage, pieces_from_video, segments_from_video
 from dubweld.video import VideoPair, VideoReader
+from dubweld.waveform import Waves
 from dubweld.xcorr import Matcher, OffsetTrack, offset_track
 
 log = logging.getLogger(__name__)
@@ -28,6 +29,8 @@ log = logging.getLogger(__name__)
 ProgressCallback = Callable[[str, float], None]
 """Called with a step name (`speed ratio`, `offsets`, `video`) and the fraction of that step done, 0 to 1."""
 CHANGEPOINT_REACH = 120.0
+# A level this close (s) to a segment's offset is that segment's
+LEVEL_SLACK = 0.030
 
 
 @dataclass
@@ -39,8 +42,8 @@ class AnalyzeOptions:
     :param donor_track: audio stream of the donor holding the dub, counted the same way
     :param ratio: donor-to-target speed ratio (target time = donor time × ratio + offset), or None to choose a
         standard one automatically
-    :param use_video: use the videos to place cuts, settle ambiguous offsets and find segments without music or effects,
-        whose offsets then come from the videos
+    :param use_video: compare the videos to choose the ratio, find every segment and bound its cuts; the audio then
+        sets the offsets. Without, or when the videos differ too much, all of it comes from the audio
     :param max_offset: only search offsets within ± this many seconds (faster on long files)
     :param cache_dir: where decoded features are cached, keyed by file size and modification time, up to 1 GB; None
         disables the cache
@@ -125,9 +128,14 @@ def analyze(
 
     fps_a = a_info.video.fps if a_info.video else None
     fps_b = b_info.video.fps if b_info.video else None
-    choice = choose_ratio(
-        matcher, fb, fps_a, fps_b, forced=options.ratio, progress=step("speed ratio"), hop=options.hop
-    )
+    footage = _footage(a_info, b_info, options, tools, step("video")) if options.use_video else None
+    choice = None
+    if footage and a_info.video and options.ratio is None:
+        choice = ratio_from_video(footage.keys, footage.donor, 1 / float(a_info.video.fps), fps_a, fps_b)
+    if choice is None:
+        choice = choose_ratio(
+            matcher, fb, fps_a, fps_b, forced=options.ratio, progress=step("speed ratio"), hop=options.hop
+        )
     log.info("speed ratio %.10f (%s, %s)", choice.ratio, choice.name, choice.method)
     stretched = stretch(fb, choice.ratio)
 
@@ -142,31 +150,42 @@ def analyze(
             VideoReader(a_info, options.target_track, 1.0, tools),
             VideoReader(b_info, options.donor_track, choice.ratio, tools),
         )
-        _compare_with_video(levels, track, video)
-    kept = prune_levels(levels)
+    pieces: list[Piece] = []
+    warnings: list[str] = []
+    if video and footage:
+        footage.donor.times = footage.donor.times * choice.ratio
+        stretches = segments_from_video(footage, video.target.frame_duration, options.max_offset)
+        if stretches:
+            waves = Waves.load(a_info, options.target_track, b_info, options.donor_track, choice.ratio, tools)
+            pieces = pieces_from_video(
+                stretches, footage, video, waves, matcher, stretched, track, levels, options.max_offset
+            )
+            if pieces:
+                warnings = _unheard(pieces)
+            else:
+                warnings.append(
+                    f"the videos show {len(stretches)} segments, but no music or effects confirm the donor's "
+                    "audio-video sync; segments may be missing"
+                )
+    if pieces:
+        for lv in levels:
+            if all(abs(lv.offset - p.offset) > LEVEL_SLACK for p in pieces):
+                lv.dropped = "no segment of the videos plays at it"
+    else:
+        if video:
+            _compare_with_video(levels, track, video)
+        kept = prune_levels(levels)
+        pieces = pieces_from_audio(matcher, stretched, track, kept)
+        levels += add_edges(pieces, matcher, stretched, options.max_offset)
+        warnings += [
+            f"offset {lv.offset:+.3f} s is a loose match (crispness {lv.crispness:.2f})"
+            for lv in kept
+            if lv.crispness < CRISP
+        ]
     for lv in levels:
         if lv.dropped:
             log.info("dropping level %+.3f s: %s", lv.offset, lv.dropped)
-
-    pieces = pieces_from_audio(matcher, stretched, track, kept)
-    levels += add_edges(pieces, matcher, stretched, options.max_offset)
-    warnings = [
-        f"offset {lv.offset:+.3f} s is a loose match (crispness {lv.crispness:.2f})"
-        for lv in kept
-        if lv.crispness < CRISP
-    ]
     if video:
-        stretches, joins = missed_segments(video, pieces, options.max_offset, step("video"))
-        by_video = pieces_from_video(stretches, joins, matcher, stretched, track, levels)
-        if by_video:
-            pieces = by_video
-            warnings = _unheard(pieces)
-            levels += add_edges(pieces, matcher, stretched, options.max_offset)
-        elif stretches:
-            warnings.append(
-                f"the videos show {len(stretches)} segments, but no music or effects confirm the donor's "
-                "audio-video sync; segments may be missing"
-            )
         for p in pieces:
             if p.video_offset is None:
                 p.video_offset = video.offset_of(p.times, p.offset)
@@ -200,6 +219,26 @@ def analyze(
     plan.normalize()
     plan.validate()
     return plan
+
+
+def _footage(
+    target: MediaInfo, donor: MediaInfo, options: AnalyzeOptions, tools: Tools, progress: Callable[[float], None] | None
+) -> Footage | None:
+    """The target's keyframes and all of the donor's frames, each on its own clock; None when a video is unusable."""
+    if not target.video or not donor.video:
+        return None
+    try:
+        keys = VideoReader(target, options.target_track, 1.0, tools).keyframes()
+        if progress:
+            progress(0.5)
+        reader = VideoReader(donor, options.donor_track, 1.0, tools)
+        frames = reader.clip(0.0, reader.duration)
+        if progress:
+            progress(1.0)
+    except ToolError as e:
+        log.warning("cannot compare the videos: %s", e)
+        return None
+    return Footage(keys, frames)
 
 
 def _compare_with_video(levels: list[Level], track: OffsetTrack, video: VideoPair) -> None:
@@ -266,8 +305,13 @@ def _segments(pieces: list[Piece], cuts: list[Cut], donor: Features, a_duration:
     segments: list[Segment] = []
     for j, p in enumerate(pieces):
         b0 = 0.0 if j == 0 else cuts[j - 1].donor_time + max(0.0, pieces[j - 1].offset - p.offset)
-        b1 = donor.duration if j == len(pieces) - 1 else cuts[j].donor_time
+        if j > 0:
+            b0 -= cuts[j - 1].stretch / 2
+        b1 = donor.duration if j == len(pieces) - 1 else cuts[j].donor_time + cuts[j].stretch / 2
         a0, a1 = max(0.0, b0 + p.offset), min(a_duration, b1 + p.offset)
+        if segments and abs(a0 - segments[-1].target_end) < 1e-6:
+            # Rounding must not make neighbors overlap
+            a0 = segments[-1].target_end
         if a1 - a0 <= 0.0:
             continue
         segments.append(

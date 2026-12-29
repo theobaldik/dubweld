@@ -1,9 +1,12 @@
 """Matching the two videos' frames, on generated ones."""
 
+from fractions import Fraction
+
 import numpy as np
 import pytest
 
 from dubweld.align import Stretch, find_stretches, settle
+from dubweld.ratio import NAMED, ratio_from_video
 from dubweld.video import HEIGHT, WIDTH, Clip
 
 FRAME = 1 / 24
@@ -93,3 +96,26 @@ class TestSettle:
         extra, joins = settle(donor, clip(shared), before, after, FRAME)
         assert extra == []
         assert (joins[0].last, joins[0].first) == pytest.approx((600 * FRAME, 672 * FRAME), abs=1e-6)
+
+
+class TestRatioFromVideo:
+    @staticmethod
+    def pair(ratio: float) -> tuple[Clip, Clip]:
+        """The target's keyframes, and a donor playing `ratio` times faster at 25 fps."""
+        target = clip(footage(12000))
+        times = np.arange(int(len(target) * FRAME / ratio * 25)) / 25
+        at = np.clip(np.round(times * ratio / FRAME).astype(int), 0, len(target) - 1)
+        return keys(target, 40), Clip(target.frames[at], times)
+
+    @pytest.mark.parametrize("name", ["pal", "pal24", "1"])
+    def test_tells_neighbors_apart(self, name: str) -> None:
+        target, donor = self.pair(float(NAMED[name]))
+        # The frame rates say PAL whatever the truth is
+        choice = ratio_from_video(target, donor, FRAME, Fraction(24000, 1001), Fraction(25))
+        assert choice is not None and choice.name == name
+
+    def test_leaves_other_ratios_and_other_videos_to_the_audio(self) -> None:
+        target, donor = self.pair(1.03)
+        assert ratio_from_video(target, donor, FRAME, None, None) is None
+        other = clip(footage(3000, seed=9))
+        assert ratio_from_video(target, other, FRAME, None, None) is None
