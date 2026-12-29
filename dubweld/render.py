@@ -13,10 +13,11 @@ from pathlib import Path
 
 import numpy as np
 
+from dubweld import loudness
 from dubweld.errors import RenderError, ToolError
 from dubweld.ffmpeg import Tools, finish, open_decoder, open_encoder, run, stderr_tail, stop
 from dubweld.plan import Plan
-from dubweld.probe import probe
+from dubweld.probe import AudioStream, probe
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +32,7 @@ CODECS: dict[str, tuple[str, str]] = {
 FILLS = ("silence", "original")
 DEFAULTS = ("original", "dub")
 PITCHES = ("shift", "keep")
+NORMALIZE = ("none", "target", "donor", "both")
 # Containers (ffprobe's names) whose clock starts anywhere; mkvmerge moves their first timestamp to 0
 REBASED = ("mpegts", "mpeg")
 
@@ -49,6 +51,9 @@ class RenderOptions:
     :param pitch: `shift` resamples (undoes a PAL speed-up's pitch rise), `keep` time-stretches (pitch-corrected donor)
     :param crossfade: length of the raised-cosine crossfade at every join, seconds
     :param force: overwrite an existing output
+    :param normalize: which audio is brought to `loudness`: `donor` (the dub), `target` (the plan's target audio
+        stream is re-encoded in place in the output, not copied), `both` or `none`
+    :param loudness: integrated loudness to normalize to, LUFS
     """
 
     language: str = "und"
@@ -60,17 +65,29 @@ class RenderOptions:
     pitch: str = "shift"
     crossfade: float = 0.030
     force: bool = False
+    normalize: str = "none"
+    loudness: float = loudness.DEFAULT_LEVEL
 
     def validate(self) -> None:
         """
         Check the options that name a choice.
 
-        :raises RenderError: on an unknown `codec`, `fill`, `default` or `pitch`
+        :raises RenderError: on an unknown `codec`, `fill`, `default`, `pitch` or `normalize`, or a `loudness` outside
+            -70 to -5 LUFS
         """
-        for name, choices in (("codec", tuple(CODECS)), ("fill", FILLS), ("default", DEFAULTS), ("pitch", PITCHES)):
+        for name, choices in (
+            ("codec", tuple(CODECS)),
+            ("fill", FILLS),
+            ("default", DEFAULTS),
+            ("pitch", PITCHES),
+            ("normalize", NORMALIZE),
+        ):
             value = getattr(self, name)
             if value not in choices:
                 raise RenderError(f"unknown {name} {value!r} (choose from {', '.join(choices)})")
+        low, high = loudness.LEVEL_RANGE
+        if not low <= self.loudness <= high:
+            raise RenderError(f"loudness {self.loudness} is outside {low:.0f} to {high:.0f} LUFS")
 
 
 def speed_filter(ratio: float, pitch: str = "shift", sample_rate: int = SAMPLE_RATE, tools: Tools | None = None) -> str:
@@ -192,6 +209,60 @@ def _ramp(n: int) -> np.ndarray:
     return (0.5 - 0.5 * np.cos(np.pi * (np.arange(n) + 0.5) / n)).astype(np.float32)
 
 
+def _normalize_filters(path: Path, index: int, stream: AudioStream, level: float, tools: Tools) -> str:
+    measured = loudness.measure(path, index, tools, skip=stream.untrimmed_priming)
+    chain = loudness.filters(measured, level, tools)
+    log.info(
+        "%s: %.1f LUFS -> %.1f LUFS", Path(path).name, measured.integrated, level if chain else measured.integrated
+    )
+    return chain
+
+
+def _codec_args(options: RenderOptions, bitrate: str, coder: str = "twoloop") -> list[str]:
+    codec, default_rate = CODECS[options.codec]
+    args = ["-c:a", codec]
+    if codec == "aac":
+        # The default coder of ffmpeg 9.1 (nmr) never returns on clicks in digital silence
+        args += ["-aac_coder", coder]
+    if bitrate or default_rate:
+        args += ["-b:a", bitrate or default_rate]
+    return args
+
+
+def _render_target(plan: Plan, a_path: Path, out_audio: Path, options: RenderOptions, tools: Tools) -> None:
+    """Encode the target's own audio, normalized, into `out_audio`."""
+    index = plan.target.audio_index
+    stream = probe(Path(a_path), tools).audio_stream(index)
+    channels = stream.channels or 2
+    chain = _normalize_filters(a_path, index, stream, options.loudness, tools)
+    filt = f"{chain},aresample={SAMPLE_RATE}" if chain else f"aresample={SAMPLE_RATE}"
+    default_rate = CODECS[options.codec][1]
+    # The default bitrates are meant for stereo
+    bitrate = f"{int(default_rate[:-1]) * max(2, channels) // 2}k" if default_rate else ""
+    decoder: subprocess.Popen | None = None
+    encoder: subprocess.Popen | None = None
+    try:
+        decoder = open_decoder(a_path, index, SAMPLE_RATE, channels, filt, tools=tools, skip=stream.untrimmed_priming)
+        # twoloop takes six times as long, minutes for a 5.1 episode, and at this bitrate fast does
+        args = _codec_args(options, bitrate, coder="fast")
+        encoder = open_encoder(out_audio, SAMPLE_RATE, channels, args, tools)
+        if decoder.stdout is None or encoder.stdin is None:
+            raise RenderError("no pipe to ffmpeg")
+        shutil.copyfileobj(decoder.stdout, encoder.stdin, 1 << 20)
+        finish(decoder, "decoding the target")
+        encoder.stdin.close()
+        finish(encoder, "encoding the target audio")
+    except BrokenPipeError as e:
+        tail = stderr_tail(encoder) if encoder is not None else ""
+        raise RenderError(f"the encoder stopped:\n{tail}") from e
+    except ToolError as e:
+        raise RenderError(str(e)) from e
+    finally:
+        for proc in (decoder, encoder):
+            if proc is not None:
+                stop(proc)
+
+
 def render_dub(
     plan: Plan,
     a_path: Path,
@@ -217,16 +288,14 @@ def render_dub(
     pad = max(1, int(round(options.crossfade * sr / 2)))
     filt = speed_filter(plan.ratio, options.pitch, sr, tools)
 
-    codec, default_rate = CODECS[options.codec]
-    args = ["-c:a", codec]
-    if codec == "aac":
-        # The default coder of ffmpeg 9.1 (nmr) never returns on clicks in digital silence
-        args += ["-aac_coder", "twoloop"]
-    if options.bitrate or default_rate:
-        args += ["-b:a", options.bitrate or default_rate]
+    args = _codec_args(options, options.bitrate or CODECS[options.codec][1])
     tapes: list[_Tape] = []
     encoder: subprocess.Popen | None = None
     try:
+        normalize_dub = options.normalize in ("donor", "both")
+        if normalize_dub:
+            chain = _normalize_filters(b_path, plan.donor.audio_index, b_stream, options.loudness, tools)
+            filt = f"{chain},{filt}" if chain else filt
         # Donor tape sample m is stretched donor time m / sr; target sample n = m + offset * sr
         donor = _Tape(
             lambda: open_decoder(
@@ -238,11 +307,15 @@ def render_dub(
         tapes.append(donor)
         target: _Tape | None = None
         if options.fill == "original":
-            a_skip = probe(Path(a_path), tools).audio_stream(plan.target.audio_index).untrimmed_priming
+            a_stream = probe(Path(a_path), tools).audio_stream(plan.target.audio_index)
+            a_filt = f"aresample={sr}"
+            # The fill is part of the dub track, so it follows the dub's level
+            if normalize_dub:
+                chain = _normalize_filters(a_path, plan.target.audio_index, a_stream, options.loudness, tools)
+                a_filt = f"{chain},{a_filt}" if chain else a_filt
+            a_skip = a_stream.untrimmed_priming
             target = _Tape(
-                lambda: open_decoder(
-                    a_path, plan.target.audio_index, sr, channels, f"aresample={sr}", tools=tools, skip=a_skip
-                ),
+                lambda: open_decoder(a_path, plan.target.audio_index, sr, channels, a_filt, tools=tools, skip=a_skip),
                 channels,
                 "the target",
             )
@@ -319,12 +392,20 @@ def _mkv_tracks(path: Path, tools: Tools) -> list[dict]:
 
 
 def mux(
-    a_path: Path, dub: Path, output: Path, options: RenderOptions, delay: float = 0.0, tools: Tools | None = None
+    a_path: Path,
+    dub: Path,
+    output: Path,
+    options: RenderOptions,
+    delay: float = 0.0,
+    tools: Tools | None = None,
+    replacement: tuple[int, Path] | None = None,
 ) -> None:
     """
     Copy every track of the target untouched and add the dub (mkvmerge, or ffmpeg when it is missing).
 
     :param delay: seconds to delay the dub by (the target audio's start time)
+    :param replacement: `(audio_index, file)`: put `file` in place of that audio stream of the target, delayed like
+        the dub
     """
     tools = tools or Tools()
     a_info = probe(Path(a_path), tools)
@@ -332,12 +413,24 @@ def mux(
     dub_default = options.default == "dub"
     if tools.has("mkvmerge"):
         cmd = [tools.mkvmerge, "-q", "-o", str(output)]
+        tracks = _mkv_tracks(a_path, tools) if dub_default or replacement else []
+        audio = [t for t in tracks if t.get("type") == "audio"]
+        replaced = audio[replacement[0]] if replacement else None
         if dub_default:
-            for t in _mkv_tracks(a_path, tools):
-                if t.get("type") == "audio":
+            for t in audio:
+                if t is not replaced:
                     cmd += ["--default-track-flag", f"{t['id']}:no"]
+        if a_info.container in REBASED:
+            delay -= a_info.start_time
+        sync = ["--sync", f"0:{round(delay * 1000)}"] if abs(delay) > 1e-4 else []
+        if replacement and replaced:
+            # Inputs are numbered from 0: the target, the replacement, the dub
+            order = [("1:0" if t is replaced else f"0:{t['id']}") for t in tracks]
+            cmd += ["--track-order", ",".join(order + ["2:0"]), "--audio-tracks", f"!{replaced['id']}"]
+        cmd.append(str(a_path))
+        if replacement and replaced:
+            cmd += _kept_properties(replaced.get("properties", {}), dub_default) + sync + [str(replacement[1])]
         cmd += [
-            str(a_path),
             "--language",
             f"0:{options.language}",
             "--track-name",
@@ -345,11 +438,7 @@ def mux(
             "--default-track-flag",
             f"0:{'yes' if dub_default else 'no'}",
         ]
-        if a_info.container in REBASED:
-            delay -= a_info.start_time
-        if abs(delay) > 1e-4:
-            cmd += ["--sync", f"0:{round(delay * 1000)}"]
-        cmd.append(str(dub))
+        cmd += sync + [str(dub)]
         try:
             run(cmd)
         except ToolError as e:
@@ -362,18 +451,20 @@ def mux(
     n_audio = len(a_info.audio)
     # -copyts: by default ffmpeg shifts the dub's first packet (AAC priming, at -21 ms) to 0, making it 21 ms late
     cmd = [tools.ffmpeg, "-nostdin", "-v", "error", "-y", "-copyts", "-i", str(a_path)]
-    if abs(delay) > 1e-4:
-        cmd += ["-itsoffset", f"{delay:.6f}"]
-    cmd += [
-        "-i",
-        str(dub),
-        "-map",
-        "0",
+    offset = ["-itsoffset", f"{delay:.6f}"] if abs(delay) > 1e-4 else []
+    for extra in [replacement[1], dub] if replacement else [dub]:
+        cmd += [*offset, "-i", str(extra)]
+    if replacement:
+        # One by one, to keep the order of the audio tracks
+        cmd += ["-map", "0:v?"]
+        for i in range(n_audio):
+            cmd += ["-map", "1:a:0" if i == replacement[0] else f"0:a:{i}"]
+        cmd += ["-map", "2:a:0", "-map", "0:s?", "-map", "0:t?"]
+        cmd += [f"-map_metadata:s:a:{replacement[0]}", f"0:s:a:{replacement[0]}"]
+    else:
         # Matroska has no data tracks (an MP4's timecode)
-        "-map",
-        "-0:d?",
-        "-map",
-        "1:a:0",
+        cmd += ["-map", "0", "-map", "-0:d?", "-map", "1:a:0"]
+    cmd += [
         "-c",
         "copy",
         f"-metadata:s:a:{n_audio}",
@@ -388,6 +479,25 @@ def mux(
         cmd += [f"-disposition:a:{i}", "0" if dub_default else ("default" if i == 0 else "0")]
     cmd += [f"-disposition:a:{n_audio}", "default" if dub_default else "0", str(output)]
     run(cmd)
+
+
+def _kept_properties(properties: dict, dub_default: bool) -> list[str]:
+    """mkvmerge options giving a replacement track the language, name and flags of the track it replaces."""
+    language = properties.get("language_ietf") or properties.get("language") or "und"
+    default = "no" if dub_default or not properties.get("default_track", True) else "yes"
+    args = ["--language", f"0:{language}", "--default-track-flag", f"0:{default}"]
+    if properties.get("track_name"):
+        args += ["--track-name", f"0:{properties['track_name']}"]
+    for key, option in (
+        ("forced_track", "--forced-display-flag"),
+        ("flag_hearing_impaired", "--hearing-impaired-flag"),
+        ("flag_visual_impaired", "--visual-impaired-flag"),
+        ("flag_commentary", "--commentary-flag"),
+        ("flag_original", "--original-flag"),
+    ):
+        if properties.get(key):
+            args += [option, "0:yes"]
+    return args
 
 
 def check_output(output: Path) -> None:
@@ -412,6 +522,7 @@ def render(
 ) -> Path:
     """
     Render the dub and write `output`: the target with every track copied plus the dub. Video is never re-encoded.
+    With `options.normalize` `target` or `both`, the plan's target audio stream is re-encoded at the new level.
 
     Nothing is written but `output` (and `keep_audio`): the work happens in a temporary directory next to `output`,
     and on failure no partial output is left behind.
@@ -448,7 +559,11 @@ def render(
         dub = Path(tmp) / "dub.mka"
         partial = Path(tmp) / f"out{output.suffix.lower()}"
         render_dub(plan, target, donor, dub, options, tools, progress)
-        mux(Path(target), dub, partial, options, delay=first_sample, tools=tools)
+        replacement = None
+        if options.normalize in ("target", "both"):
+            replacement = (plan.target.audio_index, Path(tmp) / "target.mka")
+            _render_target(plan, Path(target), replacement[1], options, tools)
+        mux(Path(target), dub, partial, options, delay=first_sample, tools=tools, replacement=replacement)
         if keep_audio is not None:
             shutil.copyfile(dub, keep_audio)
         partial.replace(output)

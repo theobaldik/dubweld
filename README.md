@@ -110,7 +110,16 @@ Render options:
 | `--default original\|dub`              | which audio track is flagged default (default original)                                                       |
 | `--pitch shift\|keep`                  | `shift` resamples (right for PAL donors); `keep` time-stretches, for donors that were already pitch-corrected |
 | `--crossfade S`                        | crossfade at joins (default 0.03 s)                                                                           |
+| `--normalize none\|target\|donor\|both`  | bring a whole track to a common loudness (default none), see below                                            |
+| `--loudness LUFS`                      | loudness `--normalize` aims for (default -23)                                                                 |
 | `--force`                              | overwrite the output                                                                                          |
+
+`--normalize` is for releases that are much quieter or louder than usual. It applies one gain to the whole track, so
+the dynamics stay. `donor` normalizes the dub (including what `--fill original` puts in it), `target` the original
+audio stream (`--target-track`), which is then re-encoded with `--codec` instead of copied, and `both` does both.
+The default level, -23 LUFS, is the [EBU R 128](https://tech.ebu.ch/loudness) broadcast level. A boost of more than
+6 dB also raises the noise, so the noise is reduced by as much. Peaks that would pass -2 dBFS are limited, which can
+leave a track slightly below the level.
 
 Global options: `-v` / `-vv` for more output, `-q` for less, `--no-cache` / `--cache-dir` for the feature cache (by
 default `~/.cache/dubweld`, keyed by file size and modification time, at most 1 GB).

@@ -10,6 +10,8 @@
 
 ### Added
 
+- Add `--normalize` and `--loudness` (`RenderOptions.normalize`, `RenderOptions.loudness`) to bring the dub, the
+  target's audio or both to a common loudness, reducing the noise of a boosted track
 - Record how many keyframes match under each speed ratio (`frames`) in the plan and the report
 
 ### Fixed

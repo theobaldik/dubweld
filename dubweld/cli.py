@@ -14,9 +14,10 @@ from dubweld.analyze import AnalyzeOptions, analyze
 from dubweld.cache import default_cache_dir
 from dubweld.errors import DubweldError
 from dubweld.ffmpeg import Tools
+from dubweld.loudness import DEFAULT_LEVEL
 from dubweld.plan import Plan
 from dubweld.ratio import parse_ratio
-from dubweld.render import CODECS, DEFAULTS, FILLS, PITCHES, RenderOptions, check_output, render
+from dubweld.render import CODECS, DEFAULTS, FILLS, NORMALIZE, PITCHES, RenderOptions, check_output, render
 from dubweld.report import write_report
 from dubweld.verify import VerifyReport, verify
 
@@ -135,6 +136,20 @@ def _render_args(p: argparse.ArgumentParser) -> None:
         help="shift: resample, undoing a PAL pitch rise (default); keep: time-stretch",
     )
     g.add_argument("--crossfade", type=float, default=0.030, metavar="S", help="crossfade at joins (default 0.03)")
+    g.add_argument(
+        "--normalize",
+        choices=NORMALIZE,
+        default="none",
+        help="bring a whole track to a common loudness: the donor's (the dub), the target's original audio "
+        "(re-encoded in the output) or both (default none)",
+    )
+    g.add_argument(
+        "--loudness",
+        type=float,
+        default=DEFAULT_LEVEL,
+        metavar="LUFS",
+        help=f"loudness --normalize aims for (default {DEFAULT_LEVEL:.0f}, EBU R 128)",
+    )
     g.add_argument("--force", action="store_true", help="overwrite the output")
 
 
@@ -229,6 +244,8 @@ def _render_options(args: argparse.Namespace) -> RenderOptions:
         pitch=args.pitch,
         crossfade=args.crossfade,
         force=args.force,
+        normalize=args.normalize,
+        loudness=args.loudness,
     )
 
 

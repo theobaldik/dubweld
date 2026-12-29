@@ -52,6 +52,7 @@
 | `rebuild.py` | the main path when both files have video: `segments_from_video`, then `pieces_from_video` measures each segment's audio offset, joins what the sound plays through, and places the cuts |
 | `analyze.py` | `analyze()` orchestrates everything into a `Plan` |
 | `plan.py` | `Plan` / `Segment` / `Cut` / `Evidence` / `Gap` / `InputRef`, JSON save/load, `to_target` / `to_donor` time mapping, the text summary |
+| `loudness.py` | `measure()` (ebur128, peak, noise floor) and the ffmpeg filters bringing a whole track to a level, for `--normalize` |
 | `render.py` | streaming render (`_Tape` readers, raised-cosine crossfades), encode, mux |
 | `verify.py` | local ±1 s residuals of the rendered track, crisp non-zero clusters (= out of sync; sparser agreement counts outside the dialogue band, only a warning near matches at 0 inside it), coverage |
 | `report.py` | self-contained HTML with inline SVG |
@@ -107,6 +108,8 @@ math may keep short `a` / `b` names (`a_info`, `fb`, `off_a`).
   warns: dialogue in one scene agrees with itself for a few windows and failed correct renders in five episodes.
 - **No limits on jump size or segment length**, and cuts are placed by evidence, never guessed in matchless gaps.
 - **Resample before `asetrate`.** `asetrate` alone assumes the input already runs at the target rate.
+- **Compensate filter delay.** `afftdn` holds the sound back 25 ms: `loudness` measures the delay with a click and
+  trims it (`alimiter` needs `latency=1`).
 - **No input seeking for audio placement.** ffmpeg `-ss` before `-i` is not sample-accurate for AAC in MP4 (21 ms
   off); `render._Tape` decodes sequentially and restarts only to go backwards.
 - **AAC goes into Matroska audio (`.mka`), never `.m4a`, before mkvmerge**: mkvmerge ignores the MP4 edit list
